@@ -1,6 +1,6 @@
 ---
 name: pi-vm
-description: Run and drive the VMs on this Windows host, headless — VirtualBox 7.1.4 lab in E:\VMBox (create/configure VMs, boot from ISO, type/scancode into a console, relay files over NAT, screenshot-verify, edit the VDI from the host; the TinyCore Pure64 17.1 VM section covers its disk install, Xorg/vesa/flwm GUI, evdev input fix) and VMware Workstation 26.0.1 lab in E:\VMWare (Mint2 converted from VBox 2026-10-22 — VDI→VMDK via clonehd, hand-authored .vmx with the PCIe-bridge fix, vmrun guest-ops pattern, VMware NAT .1/.2 networking, FW rules, AmneziaVPN split-tunneling bypass-route coexistence). Use for any VM work on this host — creating VMs, converting between hypervisors, installing OSes, networking/host-service exposure, GUI repair, post-mortem diagnosis.
+description: Run and drive the VMs on this Windows host, headless — VirtualBox 7.1.4 lab in E:\VMBox (create/configure VMs, boot from ISO, type/scancode into a console, relay files over NAT, screenshot-verify, edit the VDI from the host; the TinyCore Pure64 17.1 VM section covers its disk install, Xorg/vesa/flwm GUI, evdev input fix) and VMware Workstation 26.0.1 lab in E:\VMWare (Mint2 converted from VBox 2026-10-22 — VDI→VMDK via clonehd, hand-authored .vmx with the PCIe-bridge fix, vmrun guest-ops pattern, VMware NAT .1/.2 networking, FW rules, AmneziaVPN kill-switch / split-tunnel / bridged-LAN coexistence). Use for any VM work on this host — creating VMs, converting between hypervisors, installing OSes, networking/host-service exposure, GUI repair, post-mortem diagnosis.
 ---
 
 # pi-vm — Virtual machines on this Windows host (VirtualBox 7.1.4 + VMware Workstation 26.0.1, headless)
@@ -118,6 +118,7 @@ For **VMware** VMs the proven pattern is vmrun guest-ops (script copy in / run /
 The general pattern for "VM needs a service running on the host" (both labs, verified with Mint2):
 
 1. **Check the host service's bind — the requirement is hypervisor-specific.** In **VirtualBox NAT**, guest→`10.0.2.2` host access is relayed as a *loopback* connection, so a `127.0.0.1`-only listener IS reachable from the guest (no rebind ever needed here). In **VMware NAT**, the guest dials the real host-adapter IP (`192.168.32.1`) and packets arrive on the VMnet8 interface — never on loopback — so a `127.0.0.1` listener is invisible to the guest and the service must bind `0.0.0.0` (e.g. `E:\Programs\llamacpp\llama-server.bat` router needed `--host 0.0.0.0` for :8080 after the Mint2 conversion).
+   - **Strata example (2026-12-12):** the main API binds `127.0.0.1:47831` only (invisible to guests); its **Sharing** listener binds `0.0.0.0:47832` (PORT+1; toggle in the **Serving** UI; persists across restarts; **no extra FW rule** — Sharing self-adds the allowance). Strata *reports* the sharing URL as `10.33.0.2:47832` (it picked the tunnel adapter) — **ignore that; guests dial the physical LAN IP** `192.168.1.100:47832` since the bind is 0.0.0.0. General rule: a "share on local network" listener is the 0.0.0.0 guest-facing port; the app's self-reported URL may show a tunnel/loopback IP — use the physical IP.
 2. **Allow the VM subnet in the Windows Firewall** — blanket Allow rules, Inbound AND Outbound, Profile Any, RemoteAddress = the VM subnet(s), all ports/protocols. Proven script for the VMware subnets: `E:\VMWare\Mint2\allow-vmware-fw.ps1` (rules named "VMware VMs (all, Inbound/Outbound)", remotes `192.168.32.0/24` + `192.168.67.0/24`).
 3. **Know your gateway vs your host IP.** NAT topologies differ:
    - VirtualBox NAT: host = `10.0.2.2` (gateway doubles as host relay).
@@ -157,6 +158,14 @@ General lesson, learned the hard way with Mint2 + AmneziaVPN (tun2socks WFP capt
 - The VDI is a plain file: `mount -o loop <vdibase>.vdi /mnt` works on Windows for its ext4 partitions (see section 2 for the full VDI-edit recipe).
 - **Probe disk** (host-readable guest output when there is no network path and no input channel): attach a small second disk (`VBoxManage createhd --filename probe.vmdk --size 16 --format VMDK`); the guest hook `dd`s its log to `/dev/sdb` at fixed sectors; host reads it with `VBoxManage clonehd probe.vmdk probe.img --format RAW` + `dd skip=<sector> bs=512`. Survives ext4/FAT being unmountable on Windows.
 - **VMware serial0→file works — if the guest writes to it**: .vmx `serial0.present="TRUE"` + `serial0.fileType="file"` + `serial0.fileName=...`; the guest hook must `exec >/dev/ttyS0 2>&1`. An empty serial.log almost always means the GUEST script never wrote to ttyS0, not a broken backend (verified 2026-12-06: 84 KB of boot+hook output once the hook redirected).
+
+### Host limits & dead-ends (verified 2026-12-12)
+
+- **VMware named-pipe serial is OUTPUT-ONLY** (host→guest input impossible): with `serial0.fileType="pipe"`, a host `WriteFile` to the guest-end of the pipe blocks forever and the guest never receives input. (SendKeys into the Workstation window also fails — see section 1.) For headless guest *input*, use **VirtualBox** (`keyboardputstring`/`keyboardputscancode`/`screenshotpng`) or drive VMware via a boot-hook + readback channel (serial / probe disk / HTTP).
+- **No native ext4 access on Windows, and WSL2 is broken here** (`wsl -d <distro>` → `HCS/CreateVm/0x80070032` "request not supported"; the Mint / docker-desktop distros won't start). So you cannot loop-mount or `qemu-img`+mount a VMware **VMDK**'s ext4 partition directly. **Recipe: rescue VM** — create a small live-Linux VM (Alpine/TinyCore ISO), attach the target `.vmdk` as a second disk, boot it, `mount /dev/sdX1`, edit, power off, swap. (The VBox **VDI** loop-mount recipe in section 2 is separate.)
+- **VirtualBox COM API is broken on this host** — don't retry; use the `VBoxManage` CLI / `guestcontrol`.
+- **SSH reverse tunnel guest→host is impossible while VMnet8 guest→host data is WFP-dropped**: every attempt dies at `kex_exchange_identification` (the guest→host SSH banner never arrives even though the TCP handshake can complete). Decisive probe: host `CONNECT_OK READ=[]` on a marker socket = handshake OK, zero guest→host payload.
+- **ping ≠ TCP**: Windows Firewall blocks ICMP echo inbound by default, so guest→host ping fails even when TCP services are fine (and vice-versa). Never use ping as the TCP verdict.
 
 ---
 
@@ -296,6 +305,7 @@ cd /e/VMBox/Disks/Mint2 && nohup "/c/Program Files/Oracle/VirtualBox/VBoxManage.
   ```
   Rule of thumb: a hand-rolled .vmx needs the `pciBridge*` block BEFORE any PCIe-requiring device; NEVER pin `pciSlotNumber` values — let VMware assign.
 - Edit the .vmx only while the VM is powered off/closed.
+- **NIC-type traps (verified 2026-12-12):** `connectionType = "hostonly"` + `vnet = "VMnet8"` **silently falls back to VMnet1** (guest lands on 192.168.67.x, not the intended VMnet8 192.168.32.x). For VMware NAT use `connectionType = "nat"` + `vnet = "VMnet8"`. A vmx with **no** `connectionType` line defaults to **bridged**.
 
 ### vmrun guest-ops (the workhorse pattern — PowerShell, not git-bash)
 
@@ -344,12 +354,20 @@ Dead ends (documented so they aren't retried):
 - Bypassing only the host IP `192.168.32.1` — destination-IP matching: the reply leg is destined for `.128`, still tunneled/dropped.
 - Adding VMware to the **app** bypass list — app match can't see (a) your own `curl`/`ping` processes, (b) kernel-generated replies (SYN-ACK, ICMP echo) which have no owning process.
 
-**The fix (proven by analysis; NOT YET APPLIED — user declined 2026-10-22, OPEN ITEM):**
+**The routing-shadowing fix (necessary but NOT sufficient):**
 ```powershell
 # elevated:
 route -p add 192.168.32.0 mask 255.255.255.0 192.168.32.1 metric 10
 ```
-Persistent on-link, metric 10 beats Amnezia's re-added metric-36 route (survives reconnects; `-p` survives reboots). Then re-verify all four legs via the vmrun pattern. If the user ever wants it without the route trick, the alternative (radical, NOT chosen) was: bypass VMware at app level + run Amnezia inside the VM — rejected because it doesn't cover host-originated/kernel-replied traffic, re-creates the same bypass-route bug inside the VM, and adds double tunneling.
+Persistent on-link, metric 10 beats Amnezia's re-added metric-36 route (survives reconnects; `-p` survives reboots). **Caveat (proven 2026-12-12): this fixes ONLY the routing layer — it does NOT defeat the WFP data-path drop below it.**
+
+**Resolution (2026-12-12 — supersedes the 2026-10-22 "open item"):**
+
+With Amnezia *connected*, **guest→host TCP over VMnet8 is dropped by Amnezia's WFP callout driver regardless of route / bypass-list / split-tunnel config** (ICMP passes; guest SYNs never reach the host TCP stack — netstat shows zero `SYN_RCVD`). A/B proven: VPN-off → guest→host TCP works; VPN-on → dropped, even with `192.168.32.0/24` in the bypass list + split-tunnel on + the bogus via-gateway routes cleaned. **Only VPN-disconnected works for VMnet8.** The stage-3 patched `AmneziaVPN-service.exe` did NOT fix it (rollback proved the firewall+route fixes are what matter; the patch is irrelevant).
+
+The real LAN blocker was the **Kill Switch** (a separate feature from split-tunneling): `HKCU\Software\AmneziaVPN.ORG\AmneziaVPN\Conf\killSwitchEnabled` **defaults to TRUE when the key is absent** → blocks ALL non-tunnel traffic incl. the physical LAN and VM subnets. The GUI toggle is **greyed out while connected**; fix = *Disconnect → Settings → Connection → KillSwitch → OFF → Reconnect*. The "Exceptions" page is **DNS-only** — disabling is the only way to allow LAN (trade-off: no leak protection).
+
+**The robust VPN-on solution = the BRIDGED path, not VMnet8:** guest NIC `connectionType="bridged"` / `vnet="VMnet0"` (physical-LAN DHCP, 192.168.1.x) + **Kill Switch OFF** + host service on `0.0.0.0` + dial the host's **physical IP** `192.168.1.100`. Amnezia exempts the physical LAN, so guest→host TCP survives a connected VPN — proven end-to-end (Alpine + VMware TinyCore guests both fetched Strata `192.168.1.100:47832` with the VPN connected). Full consolidated recipe: `E:\Trash\Empty\vmware-guest-to-host-recipe.md`.
 
 **Amnezia internals (for future debugging — all read non-elevated):**
 - Stack: `AmneziaVPN-service.exe` (service) + `tun2socks.exe` (WFP capture) + `amnezia_xray.dll` (Xray engine). Install `C:\Program Files\AmneziaVPN\` (v5.0.3).
@@ -362,7 +380,7 @@ Persistent on-link, metric 10 beats Amnezia's re-added metric-36 route (survives
 
 - TinyCore 17.1 converted from VBox via the guest raw-push path (see conversion gotcha above); `TinyCore.vmdk` = 8 GB virtual / ~81 MB sparse; boots headless (`vmrun -T ws start <vmx> nogui`) with e1000e ×2 (VMnet8 + VMnet1), 1 vCPU / 1 GB, no guest additions, **no curl in the image** (wget + busybox nc only — for a literal curl test, embed curl.tcz or use `printf 'GET ... HTTP/1.0\r\n\r\n' | nc -w 6 host port`).
 - No host→guest input channel exists (section 1) — drive the VM with a boot hook (`E:\Trash\Empty\tc_bootlocal.sh`: marker + network results to `/dev/ttyS0`, probe disk sectors 1/9, and HTTP reports to host :8766) and read those channels back.
-- Network fingerprint with Amnezia ON: DHCP fine on both NICs (.130/.128); guest→host ping 0% loss; **ALL guest TCP dead** — wget/nc to host :8080 timeout, `wget http://1.1.1.1` = "Connection reset by peer", ping 1.1.1.1 100% loss. Same WFP split-tunnel family as Mint2 above but killing the guest→host DATA direction (incl. reply packets). The Amnezia client patch (`E:\Trash\Empty\amnezia-patch-plan.md`, phases 1-2) is the planned fix; this VM is the end-to-end verification rig.
+- Network fingerprint with Amnezia ON: DHCP fine on both NICs (.130/.128); guest→host ping 0% loss; **ALL guest TCP dead** — wget/nc to host :8080 timeout, `wget http://1.1.1.1` = "Connection reset by peer", ping 1.1.1.1 100% loss. Same WFP split-tunnel family as Mint2 above but killing the guest→host DATA direction (incl. reply packets). The Amnezia client patch (`E:\Trash\Empty\amnezia-patch-plan.md`) was tried and did NOT fix it; the working VPN-on path is the **bridged NIC + host physical IP** (see the Amnezia resolution above + `E:\Trash\Empty\vmware-guest-to-host-recipe.md`).
 - Probe disk for this VM: `E:\VMWare\TinyCore\probe.vmdk` attached as sata1:0.
 
 ### VMs on this host (index)
@@ -370,5 +388,5 @@ Persistent on-link, metric 10 beats Amnezia's re-added metric-36 route (survives
 | VM | Hypervisor / lab | Purpose | Config (2026-10-22) | Notes |
 |---|---|---|---|---|
 | `TinyCorePure64` | VirtualBox, `E:\VMBox\Disks\` | TinyCore 17.1 GUI | 8 GB / 16 vCPU / vram 128 / NAT / VBoxVGA / 4 GB VDI | Boots to flwm desktop; root pw `root`; input via evdev (libevdev+mtdev tczs); live disk = snapshot-diff chain (section 3 gotcha) |
-| `TinyCore` (VMware) | VMware Workstation 26.0.1, `E:\VMWare\TinyCore\` | TinyCore 17.1 converted 2026-12-06 (raw-push) | 1 vCPU / 1 GB / e1000e ×2 (VMnet8+VMnet1) / 8 GB VMDK | Boot-hook driven (no input channel); serial0→file + probe disk; Amnezia-on ⇒ guest TCP dead — verification rig for amnezia-patch-plan |
-| `Mint2` | VMware Workstation 26.0.1, `E:\VMWare\Mint2\` | LinuxMint 22 Cinnamon (was VBox, converted 2026-10-22) | 16 vCPU / 8 GB / e1000e NAT (VMnet8) / 25 GB VMDK | Guest `192.168.32.128`, user `foxclip`; ops via vmrun (section 3 pattern); no VMware Tools; Amnezia-on fix still open |
+| `TinyCore` (VMware) | VMware Workstation 26.0.1, `E:\VMWare\TinyCore\` | TinyCore 17.1 converted 2026-12-06 (raw-push) | 1 vCPU / 1 GB / e1000e ×2 (VMnet8+VMnet1) / 8 GB VMDK | Boot-hook driven (no input channel); serial0→file + probe disk; Amnezia-on ⇒ VMnet8 guest TCP dead — use bridged+physical-IP (or VPN-off) |
+| `Mint2` | VMware Workstation 26.0.1, `E:\VMWare\Mint2\` | LinuxMint 22 Cinnamon (was VBox, converted 2026-10-22) | 16 vCPU / 8 GB / e1000e NAT (VMnet8) / 25 GB VMDK | Guest `192.168.32.128`, user `foxclip`; ops via vmrun (section 3 pattern); no VMware Tools; Amnezia-on → use bridged+physical-IP or VPN-off |
