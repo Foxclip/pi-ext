@@ -1,7 +1,8 @@
-# pi-skills
+# pi-ext
 
-Pi agent skills for this machine. One package, multiple skills (conventional
-`skills/<name>/` layout — pi auto-discovers each directory).
+Pi agent package for this machine: skills + extensions. One package, multiple
+resources (conventional `skills/<name>/` and `extensions/` layouts — pi
+auto-discovers each directory).
 
 | Skill | What it does |
 |---|---|
@@ -11,13 +12,19 @@ Pi agent skills for this machine. One package, multiple skills (conventional
 | `yt-download` | Download YouTube videos via yt-dlp: quality tiers (360p–best), exported cookies, bgutil PO tokens. |
 | `screen-rec` | Record the Windows screen to video — full screen (ffmpeg gdigrab) or a single specific window (ffmpeg gfxcapture / Windows.Graphics.Capture), kill-proof .ts → clean .mp4 — and capture window stills without touching the foreground (PrintWindow; gfxcapture single-frame for GPU/DComp windows; foreground fallback for minimized). Window recording preflights the target and refuses minimized windows (gfxcapture hangs with zero frames on them). |
 
+## Extensions
+
+| Extension | What it does |
+|---|---|
+| `qwen-repeat-guard` | Mitigates the Qwen "user resent the message" hallucination: on tool-continuation requests for Qwen models, appends a trailing system message stating the real conversation state (last typed user message, nothing new since). Cache-neutral; see the file header for the verified failure analysis. |
+
 ## Install
 
 ```sh
-pi install git:github.com/Foxclip/pi-skills@v0.6.0
+pi install git:github.com/Foxclip/pi-ext@v0.6.0
 ```
 
-or add the pin `git:github.com/Foxclip/pi-skills@v0.6.0` to `packages` in
+or add the pin `git:github.com/Foxclip/pi-ext@v0.6.0` to `packages` in
 `~/.pi/agent/settings.json` (takes effect at the next session start).
 
 ## Notes
