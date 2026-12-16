@@ -49,7 +49,10 @@ function lastTypedUser(messages: AnyMessage[]): { ref?: string; snippet: string 
 		if (!text.trim()) continue; // skip empty/system-injected user shells
 		const refMatch = text.match(/<acp[^>]*>(m\d+)<\/acp>/);
 		const clean = text.replace(/<acp[^>]*>m\d+<\/acp>\s*/g, "").trim();
-		const snippet = clean.length > 60 ? clean.slice(0, 60) + "…" : clean;
+		// First line only: skip harness-injected metadata blocks that ride along
+		// in the message text (e.g. advisory notices).
+		const firstLine = clean.split("\n")[0].trim();
+		const snippet = firstLine.length > 60 ? firstLine.slice(0, 60) + "…" : firstLine;
 		return { ref: refMatch?.[1], snippet };
 	}
 	return { snippet: "" };
