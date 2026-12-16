@@ -16,15 +16,46 @@ bottom (Mint 22, DISPLAY :0). On each host, three modes:
    (Windows.Graphics.Capture), same kill-proof flow. Use this, not gdigrab
    window capture, for any modern (GPU/composited) app.
 
+## Output directory (pick deliberately — never this skill's directory)
+
+All scripts write outputs (video, stills, `rec.state`/`rec-window.state`) to the
+**cwd**. Choose the output directory BEFORE running, per output:
+
+- **Keepers** (deliverables the user may want later) → the working directory
+  (the task's project folder), or another folder you judge appropriate for them;
+  if unsure where a deliverable belongs, ask.
+- **Throwaways** (verification takes, frame-extraction sources, tests) → `/tmp`.
+- **NEVER this skill's directory or any git repo** — running the scripts from
+  inside the skill folder drops .mp4/.ts/state files into the repo and pollutes
+  `git status` (verified incident: a BlockGame session recorded six game-window
+  videos into `skills/screen-rec/` exactly this way).
+
+Run from the output directory using this skill's ABSOLUTE script path, so output
+location and script location stay independent (`SKILL_DIR` = this skill's
+directory, shown in the skill listing):
+
+```sh
+SKILL_DIR=<absolute path to this skill's directory>
+cd <output-dir>                      # working dir / /tmp / another suitable folder
+bash "$SKILL_DIR/scripts/rec.sh" record 10
+bash "$SKILL_DIR/scripts/linux/rec-window.sh" record 10 --window 0x02600040
+```
+
+Keep `start`/`stop` (and `status`) in the SAME output directory — the state
+file is cwd-scoped and `stop` self-heals from it.
+
 ## Capture (stills)
 
 ```sh
+# 0. Define the skill dir once per shell (see "Output directory" policy)
+SKILL_DIR=<absolute path to this skill's directory>
+
 # 1. Find windows (Name / Hwnd / Title)
-powershell -NoProfile -File skills/screen-rec/scripts/list-windows.ps1
+powershell -NoProfile -File "$SKILL_DIR/scripts/list-windows.ps1"
 
 # 2. PrintWindow capture — no foreground change, works on background windows
 #    (incl. Electron: Chrome, Docker Desktop). No args = all main windows.
-powershell -NoProfile -ExecutionPolicy Bypass -File skills/screen-rec/scripts/cap-windows.ps1 -OutDir caps -Targets 3673776,265058:chrome
+powershell -NoProfile -ExecutionPolicy Bypass -File "$SKILL_DIR/scripts/cap-windows.ps1" -OutDir caps -Targets 3673776,265058:chrome
 # Targets: "<hwnd>", "<hwnd>:<label>", or a process name. Output: caps/cap-<name>.png
 ```
 
@@ -33,7 +64,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File skills/screen-rec/scripts/ca
   ```sh
   # Restore + foreground (ALT-key trick bypasses the foreground lock) +
   # CopyFromScreen + put the previous foreground window back (-RestoreHwnd).
-  powershell -NoProfile -ExecutionPolicy Bypass -File skills/screen-rec/scripts/cap-foreground.ps1 -Hwnd 69232 -Out caps/term.png -RestoreHwnd 790610
+  powershell -NoProfile -ExecutionPolicy Bypass -File "$SKILL_DIR/scripts/cap-foreground.ps1" -Hwnd 69232 -Out caps/term.png -RestoreHwnd 790610
   ```
 - GPU/DComp-rendered windows (Windows Terminal, Electron): PrintWindow goes
   BLACK on these. Preferred still path for a VISIBLE window = gfxcapture
@@ -46,7 +77,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File skills/screen-rec/scripts/ca
   WARNING: gfxcapture on a MINIMIZED window HANGS with zero frames (see
   Record window) — check state first when unsure:
   ```sh
-  powershell -NoProfile -ExecutionPolicy Bypass -File skills/screen-rec/scripts/win-rect.ps1 -Hwnd N
+  powershell -NoProfile -ExecutionPolicy Bypass -File "$SKILL_DIR/scripts/win-rect.ps1" -Hwnd N
   # prints: OK <hwnd> WxH | MINIMIZED <hwnd> WxH | NOTFOUND | BADHWND
   ```
 - Non-ASCII titles come out mojibake'd in the console (code page) — identify
@@ -58,12 +89,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File skills/screen-rec/scripts/ca
 One script, three modes:
 
 ```sh
-cd <dir-for-files>
-bash skills/screen-rec/scripts/rec.sh record [SEC]    # one-shot: default 10s → .mp4
-bash skills/screen-rec/scripts/rec.sh start [MAXSEC]  # long-run: default 600s safety net
+# Output dir: pick per the "Output directory" policy, cd there, absolute script path:
+cd <output-dir>
+bash "$SKILL_DIR/scripts/rec.sh" record [SEC]    # one-shot: default 10s → .mp4
+bash "$SKILL_DIR/scripts/rec.sh" start [MAXSEC]  # long-run: default 600s safety net
 # ... do the thing ...
-bash skills/screen-rec/scripts/rec.sh stop             # kill + trim + remux → .mp4
-bash skills/screen-rec/scripts/rec.sh status           # pid / out path / live?
+bash "$SKILL_DIR/scripts/rec.sh" stop             # kill + trim + remux → .mp4
+bash "$SKILL_DIR/scripts/rec.sh" status           # pid / out path / live?
 ```
 
 **Agent-death safety** (start and stop may be in different calls/sessions):
@@ -97,11 +129,12 @@ One script, same modes/state as rec.sh (separate `rec-window.state` +
 `win-*.ts` names, so it can't clash with a full-screen run):
 
 ```sh
-cd <dir-for-files>
-bash skills/screen-rec/scripts/rec-window.sh record [sec]    --hwnd N [--cursor]
-bash skills/screen-rec/scripts/rec-window.sh start  [maxsec] --hwnd N [--cursor]
-bash skills/screen-rec/scripts/rec-window.sh stop [ts]      # self-heals from rec-window.state
-bash skills/screen-rec/scripts/rec-window.sh status
+# Output dir: pick per the "Output directory" policy, cd there, absolute script path:
+cd <output-dir>
+bash "$SKILL_DIR/scripts/rec-window.sh" record [sec]    --hwnd N [--cursor]
+bash "$SKILL_DIR/scripts/rec-window.sh" start  [maxsec] --hwnd N [--cursor]
+bash "$SKILL_DIR/scripts/rec-window.sh" stop [ts]      # self-heals from rec-window.state
+bash "$SKILL_DIR/scripts/rec-window.sh" status
 ```
 
 - Selector: `--hwnd N` (preferred — from `list-windows.ps1`, no non-ASCII
@@ -163,11 +196,12 @@ remux-to-.mp4 design as the Windows side.
 | `rec-window.sh` | Single-window video, same modes + `--window ID \| --title ERE` |
 
 ```sh
-cd <dir-for-files>
-bash scripts/linux/list-windows.sh
-bash scripts/linux/rec.sh record 10                          # → rec-<ts>.mp4
-bash scripts/linux/rec-window.sh record 10 --window 0x02600040   # or --title "ERE"
-bash scripts/linux/cap-window.sh -w 0x02600040     # or -t "vim" ; -f name.png ; -o caps
+# Output dir: pick per the "Output directory" policy, cd there, absolute script path:
+cd <output-dir>
+bash "$SKILL_DIR/scripts/linux/list-windows.sh"
+bash "$SKILL_DIR/scripts/linux/rec.sh" record 10                          # → rec-<ts>.mp4
+bash "$SKILL_DIR/scripts/linux/rec-window.sh" record 10 --window 0x02600040   # or --title "ERE"
+bash "$SKILL_DIR/scripts/linux/cap-window.sh" -w 0x02600040     # or -t "vim" ; -f name.png ; -o caps
 ```
 
 ### HARD SAFETY RULE — violating it hard-locks the whole machine (verified TWICE, both times required a reboot)
@@ -200,6 +234,7 @@ GLX/OpenGL windows. x11grab per-window froze the machine once; ImageMagick
   geometry is read at script start; a resize during a take kills that ffmpeg;
   just re-run.
 - Outputs: `rec-<ts>.{ts,mp4}`, `win-<idhex>-<ts>.{ts,mp4}` in cwd; state in
-  `rec.state` / `rec-window.state` (stop self-heals from them).
+  `rec.state` / `rec-window.state` (stop self-heals from them). Choose cwd per
+  the "Output directory" policy — never the skill directory.
 - `--window` takes decimal or `0x`-hex; `--title` is an ERE; multiple hits →
   error listing the candidates.
