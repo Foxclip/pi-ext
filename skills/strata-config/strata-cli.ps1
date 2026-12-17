@@ -41,9 +41,9 @@ $FixedKey  = "strata123"
 $MinArg    = "--conversation-cache-min-tokens"
 $MinVal    = "1024"
 $SlotsArg  = "--conversation-cache-slots"
-$SlotsVal  = "8"          # parked conversations held at once (engine default 4)
+$SlotsVal  = "16"         # parked conversations held at once (engine default 4)
 $CacheArg  = "--conversation-cache-mib"
-$CacheVal  = "24576"      # RAM budget for parked K/V, MiB (24 GB; auto-sizing caps at 8192)
+$CacheVal  = "32768"      # RAM budget for parked K/V, MiB (32 GB; auto-sizing caps at 8192)
 $Parallel  = 1          # concurrent requests: N decode together in the engine's batch slots (1 = one at a time)
 $Port      = 18500
 

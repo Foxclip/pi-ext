@@ -25,7 +25,7 @@ post-update checklist** — settle this before re-applying anything:
   It keeps a stable base + pinned run-config in `%USERPROFILE%\.strata\cli\` (outside the
   app's churny `native-instances`) and on **every launch** self-heals: vision engine →
   current version dir, GPU-vision on, `--conversation-cache-min-tokens 1024`,
-  `--conversation-cache-slots 8` + `--conversation-cache-mib 24576` (24 GB parked-K/V RAM
+  `--conversation-cache-slots 16` + `--conversation-cache-mib 32768` (32 GB parked-K/V RAM
   budget), fixed `api_key`. It serves `127.0.0.1:18500` and pi points there. `$ModelName` near the top of
   the ps1 is the knob for which installed model it serves (it re-derives the base on a
   switch). Effect on the four goals:
@@ -53,8 +53,8 @@ driven by `Desktop\strata-cli.bat`). It is fully self-contained and portable —
 resolves from `%LOCALAPPDATA%`/`%USERPROFILE%`, and it regenerates the launcher bat itself
 if missing. On each run it self-heals the pinned config in `%USERPROFILE%\.strata\cli\`:
 vision engine path → current Strata version dir, GPU-vision on,
-`--conversation-cache-min-tokens 1024`, `--conversation-cache-slots 8` +
-`--conversation-cache-mib 24576`, `parallel` (concurrent-request slots), fixed api_key; it
+`--conversation-cache-min-tokens 1024`, `--conversation-cache-slots 16` +
+`--conversation-cache-mib 32768`, `parallel` (concurrent-request slots), fixed api_key; it
 then re-points pi's `models.json`
 at `http://127.0.0.1:18500/v1` and serves in the foreground. Knobs at the top: `$ModelName`
 (which installed model to serve — switching it re-derives the base config), `$Parallel`,
