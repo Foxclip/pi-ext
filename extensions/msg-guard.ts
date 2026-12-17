@@ -1,7 +1,9 @@
 /**
- * qwen-optB-sys.ts — OPTION B′: PERSISTENT state anchor delivered as a SYSTEM message.
+ * msg-guard.ts — PERSISTENT state anchor delivered as a SYSTEM message.
  *
- * Fixes the weaknesses of both prior approaches:
+ * Mitigates the Qwen "user resent the message" hallucination (root trigger: the server
+ * chat template renders tool results as user-role turns). Cache-safe successor of the
+ * removed qwen-repeat-guard, fixing the weaknesses of both prior approaches:
  *  - qwen-repeat-guard (transient system append via before_provider_request): the anchor is
  *    not a session message, so strata's prefix matcher collapses KV reuse to ~1669 tokens.
  *  - qwen-optB (persistent custom message): cache-safe, but convertToLlm renders it as a
@@ -18,14 +20,15 @@
  *     role:"system" through untouched (messages.js). SystemMessage explicitly supports
  *     non-leading positions ("later, additional instructions" — pi-ai types.d.ts).
  *
- * Diagnostics: QWEN_OPTB_LOG=/path appends one line per outgoing request with the anchor's
+ * Diagnostics: MSG_GUARD_LOG=/path appends one line per outgoing request with the anchor's
  * payload role — it must read "system" (not "user") for the flip to have worked.
  */
 
 import { appendFileSync } from "node:fs";
 import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
-const CT = "qwen-optB-sys";
+const CT = "msg-guard";
+const LEGACY_CT = "qwen-optB-sys"; // anchors persisted under the old name, before the rename
 const ANCHOR =
 	`[pi-state-check] No new typed user message has arrived since the original task prompt. ` +
 	`Everything after it is tool output (including dialog answers) and your own replies — ` +
@@ -58,7 +61,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("context_with_system", (event) => {
 		try {
 			const messages = event.messages.map((m) => {
-				if (m.role === "custom" && m.customType === CT) {
+				if (m.role === "custom" && (m.customType === CT || m.customType === LEGACY_CT)) {
 					return {
 						role: "system" as const,
 						content: typeof m.content === "string" ? m.content : "",
@@ -76,7 +79,7 @@ export default function (pi: ExtensionAPI) {
 	// Diagnostics: confirm the anchor reaches the payload as role:"system".
 	pi.on("before_provider_request", (event, ctx) => {
 		try {
-			const logFile = process.env.QWEN_OPTB_LOG;
+			const logFile = process.env.MSG_GUARD_LOG;
 			if (!logFile) return;
 			const payload = event.payload as { messages?: Array<{ role?: string; content?: unknown }> } | undefined;
 			const messages = payload?.messages;
@@ -100,7 +103,7 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 			const tail = roles.slice(-6).join(",");
-			appendFileSync(logFile, `[optB-sys] model=${ctx?.model?.id ?? "?"} n=${messages.length} anchorRole=${anchorRole} anchors=${anchorCount} tail=[${tail}]\n`, "utf8");
+			appendFileSync(logFile, `[msg-guard] model=${ctx?.model?.id ?? "?"} n=${messages.length} anchorRole=${anchorRole} anchors=${anchorCount} tail=[${tail}]\n`, "utf8");
 		} catch {
 			// ignore diagnostics failures
 		}
