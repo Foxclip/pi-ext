@@ -11,6 +11,8 @@ auto-discovers each directory).
 | `vpn-control` | Turn the AmneziaVPN desktop app on/off, check status, switch the active server (UI Automation, windowless). |
 | `yt-download` | Download YouTube videos via yt-dlp: quality tiers (360p–best), exported cookies, bgutil PO tokens. |
 | `screen-rec` | Record the Windows screen to video — full screen (ffmpeg gdigrab) or a single specific window (ffmpeg gfxcapture / Windows.Graphics.Capture), kill-proof .ts → clean .mp4 — and capture window stills without touching the foreground (PrintWindow; gfxcapture single-frame for GPU/DComp windows; foreground fallback for minimized). Window recording preflights the target and refuses minimized windows (gfxcapture hangs with zero frames on them). |
+| `pi-vm` | Run and drive the VMs on this Windows host, headless — VirtualBox 7.1.4 lab (E:\VMBox: create/configure/boot-from-ISO/console-input/file-relay/screenshot-verify/host-side VDI editing, TinyCore Pure64) and VMware Workstation 26.0.1 lab (E:\VMWare: VBox→VMware conversion, hand-authored .vmx, vmrun guest ops, NAT networking, AmneziaVPN coexistence), plus post-mortem diagnosis. |
+| `strata-config` | Re-apply the local Strata tweaks that app updates silently revert — host-server request-body limit, vision image-cache cap, GPU vision encoding, conversation-cache min-tokens. Motivation-first procedure (paths/values are drifting anchors): update detection, instance-config location by model, migration restart flow, verification per tweak, skip-if-upstream-fixed rules. Use after any Strata update or when 413/body-too-large, vision-fell-back-to-CPU, image re-encode storms, or cache-eviction SSD churn appear. |
 
 ## Extensions
 

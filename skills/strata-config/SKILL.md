@@ -1,0 +1,157 @@
+---
+name: strata-config
+description: "Re-apply the local Strata tweaks that Strata app updates silently revert — large HTTP request bodies (host-server body limit), the vision image-cache trim cap, GPU vision encoding, and conversation-cache min-tokens. Use after any Strata update or reinstall, or when these symptoms return — large multimodal requests failing with body-too-large/413, image-heavy sessions re-encoding every turn, vision encoding falling back to CPU, or conversation-cache eviction SSD churn. Covers locating the active bundle and instance configs, the migration restart flow, verification, and skip-if-upstream-fixed rules."
+---
+
+# strata-config — re-apply local Strata tweaks after updates
+
+Strata (the local LLM server app, `%LOCALAPPDATA%\Programs\Strata` + `%LOCALAPPDATA%\Strata`)
+self-updates, and **every update silently reverts the local tweaks below**: app-managed source
+files get overwritten from fresh bundles, and user instance configs get regenerated (often
+under new UUIDs). Your job after any update is to **re-establish the four goals** — not to
+blindly replay old edits.
+
+Everything concrete in this file (paths, values, flag names) was observed on Strata
+0.1.82/0.1.83 (Dec 2026) and **will drift**. Treat them as "last known anchors": re-derive
+the current equivalents from the motivation + grep hints, and skip anything upstream has
+fixed natively.
+
+## Workflow (after every Strata update)
+
+1. **Detect the update** — compare `%LOCALAPPDATA%\Strata\components\control\active.json`
+   (version) and `%LOCALAPPDATA%\Programs\Strata\control\VERSION` against the state file
+   (below). Also re-check on demand whenever any symptom appears.
+2. **Per tweak: check current state first** → apply only what's missing → back up before
+   editing → verify it took effect.
+3. **Config edits need a runtime restart** via the migration flow (section below); the host
+   server tweak needs a host/desktop restart instead.
+4. **Report** — version patched, per-tweak status (applied / already present /
+   skipped-because X), anything that looks different from last time.
+
+## State file
+
+Keep a small JSON state file at `%LOCALAPPDATA%\strata-config\reapply-state.json`
+(create the dir). **Never write state into this skill directory** — it's a git checkout.
+Record: last applied version, per-tweak status + values + date. Use it to notice what a new
+update reverted, keep re-runs idempotent, and report deltas.
+
+## The four goals (motivation first)
+
+### 1. Large HTTP request bodies must get through
+
+**Why:** Strata's Node host server caps request body size (~12 MB last seen). Workflows on
+this machine — pi agents talking to Strata, VM clone sessions carrying dozens of images —
+send 20–30 MB JSON payloads. At the default cap these fail ("Request body too large" / 413),
+which breaks whole sessions, not just one request.
+
+**Goal:** the OpenAI-compatible dispatch path (`/v1/chat/completions`, `/v1/messages`,
+`/v1/responses`) accepts bodies up to **≥ 256 MB**.
+
+**Last known location:** `%LOCALAPPDATA%\Programs\Strata\host\server\index.mjs` — the
+`nativeGateway` dispatch, a `readBody(req, 12*1024*1024)` call (minified-style file, often
+one long line; grep `readBody` near the `/v1/` route strings). This `host/` tree is
+app-managed (NOT inside the versioned `components/` bundles) and gets rewritten by desktop
+updates — it has been seen reverted twice, so always re-check.
+
+**Apply:** back up the file (timestamped `.bak`), raise the limit constant, restart the host
+(restart the Strata desktop app or its node host process).
+
+**Verify:** grep the file for the new limit; send a test request > 12 MB (e.g. payload with
+a large base64 image) and expect a normal 2xx, not 413.
+
+### 2. The vision image cache must hold a busy session's images
+
+**Why:** the Python server trims its encoded-image (`.sve`) cache at a small cap (64 entries
+last seen). Image-heavy sessions thrash it: every turn re-encodes images (~1 s each on CPU,
+~0.15 s on GPU), which pushed steady-state per-turn latency from ~1.6 s to ~19 s. Raising
+the cap to **256** fixed this.
+
+**Goal:** the image-cache trim cap is **≥ 256 entries**.
+
+**Last known location:** the **active control bundle's** `serve/server.py` — a trim loop
+`while len(self.cache) > 64:` plus its guard `if len(self.cache) <= 64:` (grep `self.cache`).
+Bundles live in `%LOCALAPPDATA%\Strata\components\control\<version>\`; the active version is
+in `active.json` in that directory. A deployed mirror may exist at
+`%LOCALAPPDATA%\Programs\Strata\control` — **determine which copy the running server actually
+launched** (running python process command line, or `strata.py runtime status`) and patch
+that one; if the mirror is also a launch candidate, keep both consistent and note the drift.
+
+**Apply:** back up (`server.py.bak-<timestamp>`), raise both numbers, restart the runtime.
+
+**Verify:** grep the patched file for the new cap; in an image-heavy session, engine logs
+should show no re-encode storms (and possibly a cache-size line at startup).
+
+### 3. Vision encoding should run on the GPU
+
+**Why:** vision encoding defaults to CPU. Encoding a few dozen images on CPU adds ~90 s to
+cold start (measured here: 164 s → 73 s once moved to GPU; ~0.15 s/image vs ~1 s). Steady
+state is unaffected, so this is a pure win **as long as VRAM allows**.
+
+**Goal:** the current instance's config enables GPU vision — last seen as `vision.gpu: true`
+and top-level `ui_vision_device: "gpu"` — **conditional on VRAM headroom**: check
+`nvidia-smi` free VRAM first. The vision reader must fit in free VRAM or be handled by the
+elastic path; on small quants (e.g. IQ3_XXS) everything fit with GBs to spare, on larger
+models the reader may shrink the expert cache. If the model + vision clearly won't fit,
+**do not force it** — leave CPU vision, and say so in your report.
+
+**Last known location:** `~\.strata\data\native-instances\<uuid>.json` (one file per
+installed model; **UUIDs change across updates/installs — identify the file by its
+`model_name`**). The exact enum for `ui_vision_device` may drift; grep the server code for
+how it's consumed if `"gpu"` doesn't look right. The app has been seen re-running setup and
+**resetting these values** — re-check after every update.
+
+**Apply:** back up, edit the JSON (validate with `python -m json.tool`), restart via the
+migration flow.
+
+**Verify:** engine log shows the vision reader on the GPU ("on the GPU" / elastic-reader
+lines), fast image encode times, and the expert cache in the expected state for that model
+(fits fully in free VRAM, or a deliberate shrink that still leaves the model loaded).
+
+### 4. Don't let the conversation cache park tiny conversations
+
+**Why:** with an auto-sized conversation-cache budget, the engine parks even tiny
+conversations as snapshots → eviction churn (observed: ~24 evictions/hr, ~2 GB SSD writes
+per turn) with zero reuse benefit. A min-tokens floor prevents parking conversations below
+a useful size. Important: the app's auto-add for this flag **does not fire when the budget
+is auto-sized** (an ordering bug), so it must be set explicitly.
+
+**Goal:** the instance's engine args (`user_args`) contain
+`--conversation-cache-min-tokens 1024` (value may be re-justified against current RAM/cache
+headroom; 1024 was chosen here after analysis showed the cache was a no-op at peak).
+
+**Last known location:** same native-instance JSON as #3 — the `user_args` array (alongside
+e.g. `--vram-reserve-mib`). If the flag was renamed upstream, grep the engine `--help` /
+server code for `min-tokens` / `min_tokens`.
+
+**Apply:** back up, add the two array elements, validate JSON, restart via migration flow.
+
+**Verify:** the engine's `/metrics` endpoint shows `conversation_cache_min_tokens=1024`;
+the startup log shows the cache budget re-sized as expected.
+
+## Restart mechanics (as last observed; adapt if the CLI changes)
+
+- Edit the **persistent instance config** (`~\.strata\data\native-instances\*.json`), not
+  the app-generated launch mirror (`%LOCALAPPDATA%\Strata\install\strata-<model>.json` —
+  the app regenerates that from the instance config).
+- Hand-editing the config trips the restart gate
+  (`source_config_changed_restart_requires_migration`). The two-step migration flow:
+  1. `runtime restart --profile app-1 --plan --allow-source-migration --output json`
+     → read `candidate_source_sha256`, `current_owner_id`, `current_instance_id`
+  2. `runtime restart --profile app-1 --allow-source-migration --if-source-sha256 <sha>
+     --if-owner-id <id> --if-instance-id <id>`
+- CLI invocation quirks on this machine: run from the control bundle directory with the
+  **bundled interpreter by literal path** (`python/python.exe strata.py ...` — the shell
+  safety net blocks variable indirection and one-liner forms), env `PYTHONUTF8=1
+  PYTHONNOUSERSITE=1`, unset `PYTHONHOME`/`PYTHONPATH`.
+- Tweaks #1 (host server) need a **host/desktop restart**, not a runtime restart; #2–#4
+  take effect on the runtime restart above.
+
+## Safety rules
+
+- **Idempotent:** verify current state before every edit; skip what's already in place.
+- **Back up** every file before editing (timestamped `.bak` beside the original).
+- **Validate** JSON after every config edit.
+- **Don't force** a tweak that no longer makes sense — upstream may have fixed the default,
+  renamed/removed the flag, or VRAM may be too tight. Skip it and report why.
+- **Report** after each run: version, per-tweak outcome, unexpected drift you noticed
+  (new paths, new defaults, new gates) — so this skill can be updated.
