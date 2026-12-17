@@ -1,6 +1,6 @@
 ---
 name: strata-config
-description: "Re-apply the local Strata tweaks that Strata app updates silently revert — large HTTP request bodies (host-server body limit), the vision image-cache trim cap, GPU vision encoding, and conversation-cache min-tokens. Use after any Strata update or reinstall, or when these symptoms return — large multimodal requests failing with body-too-large/413, image-heavy sessions re-encoding every turn, vision encoding falling back to CPU, or conversation-cache eviction SSD churn. Covers locating the active bundle and instance configs, the migration restart flow, verification, and skip-if-upstream-fixed rules."
+description: "Re-apply the local Strata tweaks that Strata app updates silently revert — large HTTP request bodies (host-server body limit), the vision image-cache trim cap, GPU vision encoding, and conversation-cache min-tokens. Use after any Strata update or reinstall, or when these symptoms return — large multimodal requests failing with body-too-large/413, image-heavy sessions re-encoding every turn, vision encoding falling back to CPU, or conversation-cache eviction SSD churn. Covers locating the active bundle and instance configs, the migration restart flow, verification, skip-if-upstream-fixed rules, and the bundled self-healing CLI launcher (strata-cli.ps1 — portable, regenerates its own bat/config/pi models.json)."
 ---
 
 # strata-config — re-apply local Strata tweaks after updates
@@ -24,8 +24,9 @@ post-update checklist** — settle this before re-applying anything:
 - **CLI mode** — `Desktop\strata-cli.bat` launches `Desktop\strata-cli.ps1` (the brain).
   It keeps a stable base + pinned run-config in `%USERPROFILE%\.strata\cli\` (outside the
   app's churny `native-instances`) and on **every launch** self-heals: vision engine →
-  current version dir, GPU-vision on, `--conversation-cache-min-tokens 1024`, fixed
-  `api_key`. It serves `127.0.0.1:18500` and pi points there. `$ModelName` near the top of
+  current version dir, GPU-vision on, `--conversation-cache-min-tokens 1024`,
+  `--conversation-cache-slots 8` + `--conversation-cache-mib 24576` (24 GB parked-K/V RAM
+  budget), fixed `api_key`. It serves `127.0.0.1:18500` and pi points there. `$ModelName` near the top of
   the ps1 is the knob for which installed model it serves (it re-derives the base on a
   switch). Effect on the four goals:
   - **#3 GPU vision + #4 min-tokens → automated.** The ps1 re-asserts both into the pinned
@@ -43,6 +44,29 @@ post-update checklist** — settle this before re-applying anything:
 **After an update, identify the mode first** (a CLI window listening on 18500? the desktop
 app running?). In CLI mode the post-update job is usually **only #2**; #3/#4 self-restore on
 the next launch and #1 is moot.
+
+### The launcher script (bundled with this skill)
+
+A canonical copy of the CLI brain lives in this skill directory:
+**`strata-config/strata-cli.ps1`** (the live working copy is `Desktop\strata-cli.ps1`,
+driven by `Desktop\strata-cli.bat`). It is fully self-contained and portable — every path
+resolves from `%LOCALAPPDATA%`/`%USERPROFILE%`, and it regenerates the launcher bat itself
+if missing. On each run it self-heals the pinned config in `%USERPROFILE%\.strata\cli\`:
+vision engine path → current Strata version dir, GPU-vision on,
+`--conversation-cache-min-tokens 1024`, `--conversation-cache-slots 8` +
+`--conversation-cache-mib 24576`, `parallel` (concurrent-request slots), fixed api_key; it
+then re-points pi's `models.json`
+at `http://127.0.0.1:18500/v1` and serves in the foreground. Knobs at the top: `$ModelName`
+(which installed model to serve — switching it re-derives the base config), `$Parallel`,
+`$MinVal`, `$SlotsVal`, `$CacheVal`, `$Port`, `$FixedKey`.
+
+Gotchas when re-applying or regenerating it:
+- Plain `$cfg.foo = ...` **cannot add** a property absent from the parsed JSON — the script
+  sets every tweak field via `Add-Member -Force` instead. Keep that pattern.
+- New-computer migration: copy just this one .ps1, run it once, and everything else
+  (bat, base+pinned configs, pi models.json patch) is rebuilt. No separate installer needed.
+- It never touches goal #2 (the `serve/server.py` image-cache source patch) — that stays
+  manual, see §2.
 
 ## Workflow (after every Strata update)
 
