@@ -81,6 +81,10 @@ fixed `apiKey` (`strata123`). The host's own pi keeps using `127.0.0.1`.
 - **Security note:** the fixed key is weak and the bind is all-interfaces — fine for
   a trusted home LAN, but set `$ListenHost = "127.0.0.1"` if the server must not be
   exposed beyond localhost.
+- **Gotcha:** `Get-NetFirewallRule` needs elevation just to *read* rules — non-elevated
+  it fails (often silently with `-ErrorAction SilentlyContinue` → false "rule missing").
+  The ps1 therefore checks via `netsh advfirewall firewall show rule name=...` exit code
+  (0 = exists, 1 = not), which works unprivileged.
 
 Gotchas when re-applying or regenerating it:
 - Plain `$cfg.foo = ...` **cannot add** a property absent from the parsed JSON — the script

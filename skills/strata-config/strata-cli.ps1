@@ -259,12 +259,15 @@ if ($conn) {
 # VM) cannot reach the server even though it is bound to 0.0.0.0.
 if ($ListenHost -ne "127.0.0.1") {
     $ruleName = "Strata CLI server (TCP $Port)"
-    $fwRule = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
+    # Check via netsh's exit code: Get-NetFirewallRule needs elevation just to
+    # READ rules, so it false-negatives when the bat runs as a normal user.
+    netsh advfirewall firewall show rule name=$ruleName > $null 2>&1
+    $ruleExists = ($LASTEXITCODE -eq 0)
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
-    if ($fwRule) {
+    if ($ruleExists) {
         Write-Host "      Firewall rule present: $ruleName" -ForegroundColor Green
     } elseif ($isAdmin) {
-        New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -Profile Any | Out-Null
+        netsh advfirewall firewall add rule name=$ruleName dir=in action=allow protocol=TCP localport=$Port > $null 2>&1
         Write-Host "      Firewall rule created: $ruleName" -ForegroundColor Green
     } else {
         Write-Host "      WARNING: not running as admin - inbound TCP $Port may be" -ForegroundColor Yellow
