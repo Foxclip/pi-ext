@@ -15,7 +15,10 @@
       4. makes sure the launcher bat exists (regenerates it when missing);
       5. makes sure pi's models.json points at http://127.0.0.1:18500/v1 with
          the fixed key (rewrites it only when it differs);
-      6. refuses to start while port 18500 is already in use;
+      6. refuses to start while port 18500 is already in use, and (when
+         listening beyond localhost) makes sure a Windows firewall rule allows
+         inbound TCP on the port - creates one when elevated, otherwise prints
+         the exact command to run once as admin;
       7. starts the server in the foreground (keep the window open).
 
     The base + pinned configs live in %USERPROFILE%\.strata\cli — outside the
@@ -46,6 +49,10 @@ $CacheArg  = "--conversation-cache-mib"
 $CacheVal  = "32768"      # RAM budget for parked K/V, MiB (32 GB; auto-sizing caps at 8192)
 $Parallel  = 1          # concurrent requests: N decode together in the engine's batch slots (1 = one at a time)
 $Port      = 18500
+$ListenHost = "0.0.0.0" # bind address. 0.0.0.0 = all interfaces, so VMs / other
+                        # machines on the LAN can reach the API (VM-side pi uses
+                        # http://<this machine's LAN IP>:18500/v1). Set to
+                        # "127.0.0.1" for local-only (old behavior).
 
 # ------------------------------------------------------------------ paths (env-relative => portable)
 $Control     = Join-Path $env:LOCALAPPDATA "Programs\Strata\control"
@@ -248,6 +255,24 @@ if ($conn) {
     exit 1
 }
 
+# LAN firewall: without an inbound allow rule, other machines (e.g. the Mint2
+# VM) cannot reach the server even though it is bound to 0.0.0.0.
+if ($ListenHost -ne "127.0.0.1") {
+    $ruleName = "Strata CLI server (TCP $Port)"
+    $fwRule = Get-NetFirewallRule -DisplayName $ruleName -ErrorAction SilentlyContinue
+    $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($fwRule) {
+        Write-Host "      Firewall rule present: $ruleName" -ForegroundColor Green
+    } elseif ($isAdmin) {
+        New-NetFirewallRule -DisplayName $ruleName -Direction Inbound -Action Allow -Protocol TCP -LocalPort $Port -Profile Any | Out-Null
+        Write-Host "      Firewall rule created: $ruleName" -ForegroundColor Green
+    } else {
+        Write-Host "      WARNING: not running as admin - inbound TCP $Port may be" -ForegroundColor Yellow
+        Write-Host "      blocked. Run this once in an elevated PowerShell:" -ForegroundColor Yellow
+        Write-Host "        netsh advfirewall firewall add rule name=""$ruleName"" dir=in action=allow protocol=TCP localport=$Port" -ForegroundColor Yellow
+    }
+}
+
 # ------------------------------------------------------------------ 7. serve (foreground)
 $env:PYTHONUTF8 = "1"
 $env:PYTHONNOUSERSITE = "1"
@@ -258,8 +283,21 @@ $env:STRATA_API_KEY = $FixedKey
 Set-Location $Control
 Write-Host ""
 Write-Host "Starting Strata server in the foreground - keep this window open."
-Write-Host "API: http://127.0.0.1:$Port/v1"
+Write-Host "API (local): http://127.0.0.1:$Port/v1"
+if ($ListenHost -ne "127.0.0.1") {
+    # best-effort LAN IP for the display line (default-route interface)
+    $lanIp = $null
+    try {
+        $defRoute = Get-NetRoute -DestinationPrefix "0.0.0.0/0" -ErrorAction SilentlyContinue |
+            Sort-Object RouteMetric | Select-Object -First 1
+        if ($defRoute) {
+            $lanIp = (Get-NetIPAddress -InterfaceIndex $defRoute.ifIndex -AddressFamily IPv4 -ErrorAction SilentlyContinue).IPAddress
+        }
+    } catch { }
+    if ($lanIp) { Write-Host "API (LAN, for VMs): http://${lanIp}:$Port/v1" }
+    else        { Write-Host "API (LAN, for VMs): http://<this machine's LAN IP>:$Port/v1" }
+}
 Write-Host ""
-& $Py strata.py serve --profile $PinnedPath --host 127.0.0.1 --port $Port
+& $Py strata.py serve --profile $PinnedPath --host $ListenHost --port $Port
 Write-Host ""
 Write-Host "Server stopped."

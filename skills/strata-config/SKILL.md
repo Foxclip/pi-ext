@@ -26,7 +26,9 @@ post-update checklist** — settle this before re-applying anything:
   app's churny `native-instances`) and on **every launch** self-heals: vision engine →
   current version dir, GPU-vision on, `--conversation-cache-min-tokens 1024`,
   `--conversation-cache-slots 16` + `--conversation-cache-mib 32768` (32 GB parked-K/V RAM
-  budget), fixed `api_key`. It serves `127.0.0.1:18500` and pi points there. `$ModelName` near the top of
+  budget), fixed `api_key`. It serves port `18500` (bound to `$ListenHost`,
+  default `0.0.0.0` = LAN-reachable; see "LAN access for VMs" below) and the
+  host's pi points at `127.0.0.1:18500`. `$ModelName` near the top of
   the ps1 is the knob for which installed model it serves (it re-derives the base on a
   switch). Effect on the four goals:
   - **#3 GPU vision + #4 min-tokens → automated.** The ps1 re-asserts both into the pinned
@@ -58,7 +60,27 @@ vision engine path → current Strata version dir, GPU-vision on,
 then re-points pi's `models.json`
 at `http://127.0.0.1:18500/v1` and serves in the foreground. Knobs at the top: `$ModelName`
 (which installed model to serve — switching it re-derives the base config), `$Parallel`,
-`$MinVal`, `$SlotsVal`, `$CacheVal`, `$Port`, `$FixedKey`.
+`$MinVal`, `$SlotsVal`, `$CacheVal`, `$Port`, `$ListenHost`, `$FixedKey`.
+
+### LAN access for VMs
+
+`$ListenHost` defaults to `0.0.0.0`, so the server is reachable from other machines
+on the LAN (e.g. the Mint2 VM's pi) at `http://<host LAN IP>:18500/v1` with the same
+fixed `apiKey` (`strata123`). The host's own pi keeps using `127.0.0.1`.
+
+- **Firewall:** Windows blocks inbound by default. When `$ListenHost` ≠ `127.0.0.1`
+  the ps1 checks for an inbound allow rule named `Strata CLI server (TCP <port>)`:
+  created automatically if the ps1 runs elevated, otherwise it prints the one-time
+  command to run in an **elevated** PowerShell:
+  `netsh advfirewall firewall add rule name="Strata CLI server (TCP 18500)" dir=in action=allow protocol=TCP localport=18500`
+- **VM side (e.g. Mint2):** point its pi provider at
+  `baseUrl=http://192.168.1.100:18500/v1` (host LAN IP as of Dec 2026 — re-check with
+  `ipconfig` / `Get-NetIPAddress` if it drifts, e.g. DHCP renewal), same `apiKey`.
+  The launcher prints the LAN URL at startup. Requires the VM to reach the host on
+  the LAN (bridged adapter, or NAT with the usual host-gateway setup).
+- **Security note:** the fixed key is weak and the bind is all-interfaces — fine for
+  a trusted home LAN, but set `$ListenHost = "127.0.0.1"` if the server must not be
+  exposed beyond localhost.
 
 Gotchas when re-applying or regenerating it:
 - Plain `$cfg.foo = ...` **cannot add** a property absent from the parsed JSON — the script
