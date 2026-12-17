@@ -16,7 +16,39 @@ Everything concrete in this file (paths, values, flag names) was observed on Str
 the current equivalents from the motivation + grep hints, and skip anything upstream has
 fixed natively.
 
+## Two run modes — CLI launcher vs desktop app
+
+This machine runs Strata one of two ways, and **which mode is active changes the
+post-update checklist** — settle this before re-applying anything:
+
+- **CLI mode** — `Desktop\strata-cli.bat` launches `Desktop\strata-cli.ps1` (the brain).
+  It keeps a stable base + pinned run-config in `%USERPROFILE%\.strata\cli\` (outside the
+  app's churny `native-instances`) and on **every launch** self-heals: vision engine →
+  current version dir, GPU-vision on, `--conversation-cache-min-tokens 1024`, fixed
+  `api_key`. It serves `127.0.0.1:18500` and pi points there. `$ModelName` near the top of
+  the ps1 is the knob for which installed model it serves (it re-derives the base on a
+  switch). Effect on the four goals:
+  - **#3 GPU vision + #4 min-tokens → automated.** The ps1 re-asserts both into the pinned
+    config each run, so after an update do nothing — the next bat run restores them. No
+    migration restart is involved (the pinned config is not the app's instance file).
+  - **#1 request-body limit → not needed.** CLI `strata.py serve` runs the Python
+    `serve/server.py` directly, which has **no** body cap (a 13 MB probe passed on 0.1.83).
+    The ~12 MB cap lives in the desktop app's Node host server, which CLI mode never uses.
+  - **#2 image-cache cap → still manual.** It's a source patch to `serve/server.py` — the
+    same file the CLI server runs. The ps1 never touches it; re-apply after updates (§2).
+- **App mode** — the desktop app runs its own Node host (~47831) + runtime, with instance
+  configs in `native-instances` that churn under new UUIDs. **All four goals apply** as
+  documented below, and #3/#4 config edits need the migration restart.
+
+**After an update, identify the mode first** (a CLI window listening on 18500? the desktop
+app running?). In CLI mode the post-update job is usually **only #2**; #3/#4 self-restore on
+the next launch and #1 is moot.
+
 ## Workflow (after every Strata update)
+
+**First: identify the run mode** (CLI launcher vs desktop app). In CLI mode the checklist
+usually shrinks to **just #2** — the ps1 auto-restores #3/#4 on each launch and #1 doesn't
+apply. See "Two run modes" above. Then:
 
 1. **Detect the update** — compare `%LOCALAPPDATA%\Strata\components\control\active.json`
    (version) and `%LOCALAPPDATA%\Programs\Strata\control\VERSION` against the state file
