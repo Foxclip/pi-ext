@@ -109,7 +109,7 @@ For **VMware** VMs the proven pattern is vmrun guest-ops (script copy in / run /
 ### Screenshots & the verify loop
 
 - VirtualBox: `screenshotpng` is the only "eye". Compare by size (a flat all-black/monochrome PNG is ~2–3 KB) + open the file to inspect.
-- VMware: `vmrun captureScreen` REQUIRES VMware Tools — Mint2 has none (VBox GA only), so capture the Workstation **window** instead via the screen-rec skill (PrintWindow). Same size-comparison heuristic applies.
+- VMware: `vmrun captureScreen` REQUIRES VMware Tools **and** a guest login (`-gu`/`-gp`) — anonymous fails with "Anonymous guest operations are not allowed" (that error is about MISSING LOGIN, not missing Tools). **Mint2 now HAS open-vm-tools 13.0.10**, so `vmrun -T ws -gu foxclip -gp <pw> captureScreen <vmx> <out.png>` works (verified 2026-12-18 — run it from PowerShell; git-bash mangles the args). For VMs WITHOUT Tools, capture the Workstation **window** via the screen-rec skill (PrintWindow) instead. Same size-comparison heuristic applies.
 - Boot wait: after `startvm`, wait ≥ 60 s before the first screenshot; TinyCore console shows `Please press Enter to activate this console` when ready.
 - A solid-black screenshot ≠ failure: (a) guest display can freeze headless-idle ~30–40 min after last activity — `reset` recovers (seen 3×); (b) X can be up but blank — check `Xorg.*.log` instead.
 
@@ -150,6 +150,7 @@ General lesson, learned the hard way with Mint2 + AmneziaVPN (tun2socks WFP capt
 - `tinycorelinux.net` throttles hard on repeated fetches (~0.5–10 KB/s); mirror `tinycorelinux.mirrorservice.org` is fast.
 - Windows console output from `ipconfig`/`ping`/`route print` is **CP866-garbled** in git-bash — it's still greppable by numbers (`192.168`, `100%`); don't try to parse the labels.
 - `ping -n 3` right after an adapter/VPN state change can report "sent = 0" (transient route-table settle) — re-run once before concluding anything.
+- **git-bash `/dev/tcp` banner reads give FALSE NEGATIVES for SSH verdicts**: `exec 3<>/dev/tcp/IP/22 && head -c N <&3` timed out (RC=124, empty) against BOTH Mint2 (`192.168.1.104`) and the known-good Win10 (`192.168.1.102`) sshd, while real `ssh`/`sshpass` connected fine (2026-12-18). The TCP *connect* itself (`exec 3<>/dev/tcp/IP/22`) does return RC=0 correctly. For any SSH/banner verdict use real `ssh`/`sshpass` or a .NET `TcpClient` `.ps1` — never `/dev/tcp`+`head`.
 
 ### Reading VM state headlessly (post-mortem without a shell in the guest)
 
@@ -272,8 +273,10 @@ The in-guest equivalent (ISO boot, VDI mounted at `/mnt`): `sudo mount /dev/sda1
 
 - **LinuxMint 22 Cinnamon** (`guestID = linuxmint64`), 16 vCPU / 8 GB, converted from VirtualBox on 2026-10-22 (recipe below). Lab dir: `E:\VMWare\Mint2\` — `Mint2.vmx` + `Mint2.vmdk` (monolithic sparse VMDK, KDMV magic, 22.3 GiB used / 25 GB capacity) + `vmware*.log` + `nvram\`. The original VBox disk survives at `E:\VMBox\Disks\Mint2\Mint2.vdi` (untouched).
 - VMware **Workstation 26.0.1** (build 25688693), `vmrun` at `C:\Program Files\VMware\VMware Workstation\vmrun.exe`.
-- **No VMware Tools** (guest has VBox Guest Additions only) — `vmrun captureScreen` fails ("Anonymous guest operations are not allowed"); screenshot via the screen-rec skill (PrintWindow on the Workstation window) instead.
+- **VMware Tools: PRESENT** — `open-vm-tools` + `open-vm-tools-desktop` **13.0.10** (build-25056151), service `active`, `vmrun checkToolsState` → `running`, `listProcessesInGuest` returns the full process table (guest-side verified 2026-12-18). The old "no VMware Tools" note was STALE. Full guest-ops chain (copy-in / runScript / copy-out / `captureScreen`) verified working from PowerShell 2026-12-18.
 - Guest user for ops: `foxclip`, password in `E:\Trash\Empty\.vbguest_pw` (file, read with `.Trim()`).
+- **Current network state (2026-12-18): BRIDGED at `192.168.1.104/24`** on the physical LAN (ens160, DHCP, gw `192.168.1.1`) — NOT the old VMnet8 NAT `192.168.32.128`. Cause: `Mint2.vmx` was rewritten 2026-12-15 with the `connectionType`/`vnet` lines REMOVED → VMware default = bridged (same thing that hit Win10). Bridged+physical-LAN is the Amnezia-resilient configuration.
+- **SSH access VERIFIED (2026-12-18):** sshd (`openssh-server`) installed, enabled, listening `0.0.0.0:22`; login + command execution proven. From the host: `SSHPASS=<pw> "/e/VMWare/Win10/bin/usr/bin/sshpass.exe" -e ssh -o UserKnownHostsFile=E:\VMWare\Mint2\_ssh_known_hosts -o StrictHostKeyChecking=accept-new foxclip@192.168.1.104 '<cmd>'`. Cleaner channel than the vmrun copy/run/copy dance. IP is DHCP — if it drifts, re-find via ARP by MAC `00:0C:29:B7:8B:66` (= `ethernet0.generatedAddress` in the .vmx).
 - Guest disk ~90% full (21.7/23.9 GiB) — leave headroom in mind.
 
 ### Conversion VBox → VMware (the proven recipe)
@@ -328,13 +331,13 @@ Get-Content 'E:\VMWare\Mint2\ct.out'
 ```
 Basic ops: `vmrun -T ws list`, `vmrun -T ws start <vmx> gui`, `stop`/`suspend`. (These work from git-bash too; only arg-heavy guest-ops need PowerShell.)
 
-### VMware lab networking (VMnet8 NAT / VMnet1 host-only)
+### VMware lab networking (VMnet8 NAT / VMnet1 host-only / physical LAN)
 
 | Net | Host IP | Purpose |
 |---|---|---|
-| VMnet8 (NAT) | `192.168.32.1` | Mint2's network — **host = .1, NAT gateway = .2**, Mint2 = `192.168.32.128` |
+| VMnet8 (NAT) | `192.168.32.1` | **host = .1, NAT gateway = .2.** Mint2 was here (`192.168.32.128`) until 2026-12-15 — it has since moved to bridged (LAN row). `.128` is stale; don't dial it. |
 | VMnet1 (host-only) | `192.168.67.1` | empty for now (FW rules already cover it) |
-| LAN (TAP/physical) | `192.168.1.101` gw `192.168.1.1` | the physical LAN |
+| LAN (physical) | host = `192.168.1.100`, gw `192.168.1.1` | the physical LAN. **Bridged guests live here:** Mint2 = `192.168.1.104`, Win10 = `192.168.1.102` (both DHCP). Amnezia exempts the physical LAN → these survive a connected VPN. (Older notes said host = `.101`; current verified value is `.100` — check `ipconfig` if unsure.) |
 
 - FW: "VMware VMs (all, Inbound/Outbound)" Allow rules (Profile Any, remotes `192.168.32.0/24` + `192.168.67.0/24`, all ports/protocols) — created by `E:\VMWare\Mint2\allow-vmware-fw.ps1` (user-run elevated). They "vanished" once in a non-elevated `Get-NetFirewallRule` read — **false alarm** (see section 1).
 - Verified end-to-end (2026-10-22, VPN **off**): VM→host ping 3/3 @ ~0.2 ms; TCP 22/80/8080 open; `curl http://192.168.32.1:8080/v1/models` → 200 OK full model list.
@@ -389,4 +392,4 @@ The real LAN blocker was the **Kill Switch** (a separate feature from split-tunn
 |---|---|---|---|---|
 | `TinyCorePure64` | VirtualBox, `E:\VMBox\Disks\` | TinyCore 17.1 GUI | 8 GB / 16 vCPU / vram 128 / NAT / VBoxVGA / 4 GB VDI | Boots to flwm desktop; root pw `root`; input via evdev (libevdev+mtdev tczs); live disk = snapshot-diff chain (section 3 gotcha) |
 | `TinyCore` (VMware) | VMware Workstation 26.0.1, `E:\VMWare\TinyCore\` | TinyCore 17.1 converted 2026-12-06 (raw-push) | 1 vCPU / 1 GB / e1000e ×2 (VMnet8+VMnet1) / 8 GB VMDK | Boot-hook driven (no input channel); serial0→file + probe disk; Amnezia-on ⇒ VMnet8 guest TCP dead — use bridged+physical-IP (or VPN-off) |
-| `Mint2` | VMware Workstation 26.0.1, `E:\VMWare\Mint2\` | LinuxMint 22 Cinnamon (was VBox, converted 2026-10-22) | 16 vCPU / 8 GB / e1000e NAT (VMnet8) / 25 GB VMDK | Guest `192.168.32.128`, user `foxclip`; ops via vmrun (section 3 pattern); no VMware Tools; Amnezia-on → use bridged+physical-IP or VPN-off |
+| `Mint2` | VMware Workstation 26.0.1, `E:\VMWare\Mint2\` | LinuxMint 22 Cinnamon (was VBox, converted 2026-10-22) | 16 vCPU / 8 GB / e1000e **bridged** (since 2026-12-15) / 25 GB VMDK | Guest `192.168.1.104` (LAN DHCP), user `foxclip`; **open-vm-tools 13.0.10 present**; **SSH verified** (sshpass + `E:\VMWare\Mint2\_ssh_known_hosts`); vmrun guest-ops + `captureScreen` work from PowerShell; Amnezia-resilient (bridged path) |
