@@ -39,8 +39,10 @@ import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const CT = "msg-guard";
 const LEGACY_CT = "qwen-optB-sys"; // anchors persisted under the old name, before the rename
+// Anchors persisted before this prefix change carry "[pi-state-check]"; the flip matches on
+// customType, so old and new anchors both keep working.
 const ANCHOR =
-	`[pi-state-check] No new typed user message has arrived since the original task prompt. ` +
+	`[msg-guard] No new typed user message has arrived since the original task prompt. ` +
 	`Everything after it is tool output (including dialog answers) and your own replies — ` +
 	`these are not user messages and not resent requests. Do not conclude the user repeated ` +
 	`a message; do not restart or re-acknowledge the task; continue the current task.`;
@@ -156,7 +158,7 @@ export default function (pi: ExtensionAPI) {
 						.map((p) => p.text ?? "")
 						.join(" ");
 				}
-				if (text.includes("[pi-state-check]")) {
+				if (text.includes("[msg-guard]") || text.includes("[pi-state-check]")) {
 					anchorRole = m.role ?? "?";
 					anchorCount++;
 				}
