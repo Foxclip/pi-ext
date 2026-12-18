@@ -14,6 +14,8 @@
  *  1. tool_execution_end -> pi.sendMessage PERSISTS the anchor as a CustomMessageEntry (in the
  *     session). Persistence is what makes it cache-safe: the anchor is present in every
  *     re-render at a pinned position, so payload(k) stays a strict prefix of payload(k+1).
+ *     The anchor quotes the last real user message (whitespace-collapsed, <=80 chars) to ground
+ *     the model in the actual transcript; falls back to the static text when none is found.
  *  2. context_with_system runs on the AgentMessage[] transcript BEFORE convertToLlm, while
  *     customType is still present (runner.js emitContext -> sdk transformContext). This handler
  *     flips each persisted custom anchor into a real SystemMessage. convertToLlm then passes
@@ -39,13 +41,52 @@ import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const CT = "msg-guard";
 const LEGACY_CT = "qwen-optB-sys"; // anchors persisted under the old name, before the rename
-// Anchors persisted before this prefix change carry "[pi-state-check]"; the flip matches on
-// customType, so old and new anchors both keep working.
-const ANCHOR =
-	`[msg-guard] No new typed user message has arrived since the original task prompt. ` +
+// Anchors persisted before the [msg-guard] prefix change carry "[pi-state-check]"; the flip
+// matches on customType, so old and new anchors both keep working.
+const QUOTE_MAX = 80;
+
+function userText(content: unknown): string {
+	if (typeof content === "string") return content;
+	if (Array.isArray(content)) {
+		return content
+			.filter((p): p is { type: string; text?: string } => !!p && typeof p === "object" && (p as { type?: string }).type === "text")
+			.map((p) => p.text ?? "")
+			.join(" ");
+	}
+	return "";
+}
+
+// Last real user message on the current branch (role "user"; anchors/steers are role "custom"
+// and task results are "toolResult", so those are excluded). undefined -> static fallback.
+function findLastUserText(ctx: { sessionManager?: { getBranch?: () => unknown[] } } | undefined): string | undefined {
+	try {
+		const entries = ctx?.sessionManager?.getBranch?.() as
+			| Array<{ type?: string; message?: { role?: string; content?: unknown } }>
+			| undefined;
+		if (!Array.isArray(entries)) return undefined;
+		for (let i = entries.length - 1; i >= 0; i--) {
+			const e = entries[i];
+			if (e?.type !== "message" || e.message?.role !== "user") continue;
+			const t = userText(e.message.content).replace(/\s+/g, " ").trim();
+			if (t.length === 0) continue;
+			return t.length > QUOTE_MAX ? `${t.slice(0, QUOTE_MAX)}…` : t;
+		}
+	} catch {
+		// ignore — fall back to the static anchor
+	}
+	return undefined;
+}
+
+const ANCHOR_TAIL =
 	`Everything after it is tool output (including dialog answers) and your own replies — ` +
 	`these are not user messages and not resent requests. Do not conclude the user repeated ` +
 	`a message; do not restart or re-acknowledge the task; continue the current task.`;
+
+function buildAnchor(lastUserText: string | undefined): string {
+	return lastUserText !== undefined
+		? `[msg-guard] Last user message: "${lastUserText}". No new typed user message has arrived since it. ${ANCHOR_TAIL}`
+		: `[msg-guard] No new typed user message has arrived since the original task prompt. ${ANCHOR_TAIL}`;
+}
 
 type ModelLike = { id?: string; provider?: string; compat?: { supportsMidConvoSystemMessages?: boolean } };
 
@@ -70,7 +111,7 @@ export default function (pi: ExtensionAPI) {
 			if (modelId !== undefined && !isQwen(modelId)) return;
 			if (!midConvoFlagOk(ctx?.model as ModelLike | undefined)) return; // refuse to operate without the flag
 			const ret = pi.sendMessage(
-				{ customType: CT, content: ANCHOR, display: false },
+				{ customType: CT, content: buildAnchor(findLastUserText(ctx)), display: false },
 				{ deliverAs: "steer", triggerTurn: false },
 			) as unknown;
 			if (ret && typeof (ret as Promise<void>).catch === "function") {
