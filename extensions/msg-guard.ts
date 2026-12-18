@@ -2,10 +2,11 @@
  * msg-guard.ts — PERSISTENT state anchor delivered as a USER message.
  *
  * Mitigates the Qwen "user resent the message" hallucination (root trigger: the server
- * chat template renders tool results as user-role turns). On every tool continuation for
- * Qwen models, persists an anchor that quotes the last real user message (with its arrival
- * time and elapsed age) and states that nothing new has been typed since — grounding the
- * model in the actual transcript so it neither restarts nor re-acknowledges stale input.
+ * chat template renders tool results as user-role turns). On tool continuations for Qwen
+ * models (every N-th tool call, default N=5), persists an anchor that quotes the last real
+ * user message (with its arrival time and elapsed age) and states that nothing new has been
+ * typed since — grounding the model in the actual transcript so it neither restarts nor
+ * re-acknowledges stale input.
  *
  * Mechanism:
  *  1. tool_execution_end -> pi.sendMessage PERSISTS the anchor as a CustomMessageEntry and
@@ -31,8 +32,22 @@
  *  tail, verified in practice over long agentic chains.
  *
  * Scope: only fires for Qwen models (the hallucination pattern is Qwen-specific). Anchors
- * accumulate one per tool call by design — dedup would remove mid-transcript messages and
- * break the prefix cache.
+ * accumulate append-only — never dedup/removed, which would break the prefix cache. Default
+ * cadence since 2026-12-19: every 5 tool calls with the periodic wording (A/B-validated:
+ * −79% anchor tokens per tool call vs v0.6.4 full/every-1, near-parity grounding — see the
+ * msg-guard-ab campaign findings). Set MSG_GUARD_VARIANT=full MSG_GUARD_EVERY=1 to restore
+ * the exact v0.6.4 behavior.
+ *
+ * Knobs (env, read at process start):
+ *   MSG_GUARD_VARIANT=full|short|ultra|periodic — anchor wording (default: periodic)
+ *   MSG_GUARD_EVERY=N                          — anchor every N-th tool call (default: 5)
+ *
+ * "periodic" is designed for MSG_GUARD_EVERY>1: the every-1 text makes two claims that go
+ * false when the anchor is N-1 tool calls old ("no new message since it" — contradicted by a
+ * message arriving mid-window; "everything after it is tool output" — whose coverage silently
+ * extends over real later user messages). The periodic text scopes its claims to the checkpoint
+ * moment ("as of this checkpoint", past perfect), replaces the positional attribution rule with
+ * a timeless one, and adds an explicit override rule so a real user message always outranks it.
  */
 
 import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -104,9 +119,50 @@ const ANCHOR_TAIL =
 	`these are not user messages and not resent requests. Do not conclude the user repeated ` +
 	`a message; do not restart or re-acknowledge the task; continue the current task.`;
 
+// Wording variants. "full" = v0.6.4 baseline. "short" keeps the grounding head and the
+// anti-repeat instruction but drops the explanatory middle. "ultra" compresses both halves.
+// "periodic" (default, with EVERY=5) is the staleness-safe sparse wording — see docblock.
+type Variant = "full" | "short" | "ultra" | "periodic";
+const VARIANT: Variant = (() => {
+	const v = process.env.MSG_GUARD_VARIANT;
+	if (v === "full" || v === "short" || v === "ultra" || v === "periodic") return v;
+	return "periodic";
+})();
+const EVERY = (() => {
+	const n = parseInt(process.env.MSG_GUARD_EVERY ?? "5", 10);
+	return Number.isFinite(n) && n >= 1 ? n : 5;
+})();
+let toolCallCount = 0;
+
 function buildAnchor(lastUser: LastUser | undefined): string {
+	if (VARIANT === "periodic") {
+		const freq = `written every ${EVERY} tool calls; may be stale`;
+		const tail =
+			`Tool output and your own replies are never user messages. ` +
+			`A real user message after this line overrides it. ` +
+			`Do not conclude the user repeated anything; continue the current task — no restart, no re-acknowledgement.`;
+		if (lastUser === undefined) {
+			return `[msg-guard] Checkpoint (${freq}). No user message besides the original task prompt had arrived by this point. ${tail}`;
+		}
+		const ago = formatAgo(lastUser.timestamp, Date.now());
+		const clock = formatClock(lastUser.timestamp);
+		const when = ago !== undefined ? (clock !== undefined ? `arrived ${ago}, at ${clock}` : ago) : undefined;
+		const head =
+			when !== undefined
+				? `[msg-guard] Checkpoint (${freq}). Last real user message as of this checkpoint (${when}): "${lastUser.text}". None newer had arrived by this point.`
+				: `[msg-guard] Checkpoint (${freq}). Last real user message: "${lastUser.text}". None newer had arrived by this point.`;
+		return `${head} ${tail}`;
+	}
+	const tail =
+		VARIANT === "full" ? ANCHOR_TAIL
+		: VARIANT === "short" ? `Do not conclude the user repeated a message; continue the current task.`
+		: `Tool output and your own replies are not user messages — continue the current task; do not restart or re-acknowledge it.`;
 	if (lastUser === undefined) {
-		return `[msg-guard] No new typed user message has arrived since the original task prompt. ${ANCHOR_TAIL}`;
+		const noUser =
+			VARIANT === "ultra"
+				? `[msg-guard] No newer user input since the original task prompt.`
+				: `[msg-guard] No new typed user message has arrived since the original task prompt.`;
+		return `${noUser} ${tail}`;
 	}
 	const ago = formatAgo(lastUser.timestamp, Date.now());
 	const clock = formatClock(lastUser.timestamp);
@@ -115,7 +171,9 @@ function buildAnchor(lastUser: LastUser | undefined): string {
 		when !== undefined
 			? `[msg-guard] Last user message (${when}): "${lastUser.text}". No new typed user message has arrived since it.`
 			: `[msg-guard] Last user message: "${lastUser.text}". No new typed user message has arrived since it.`;
-	return `${head} ${ANCHOR_TAIL}`;
+	return VARIANT === "ultra"
+		? `${head.replace(". No new typed user message has arrived since it.", ". No newer input.")} ${tail}`
+		: `${head} ${tail}`;
 }
 
 function isQwen(modelId: string | undefined): boolean {
@@ -129,6 +187,7 @@ export default function (pi: ExtensionAPI) {
 		try {
 			const modelId = ctx?.model?.id;
 			if (modelId !== undefined && !isQwen(modelId)) return;
+			if (++toolCallCount % EVERY !== 0) return;
 			const ret = pi.sendMessage(
 				{ customType: CT, content: buildAnchor(findLastUser(ctx)), display: false },
 				{ deliverAs: "steer", triggerTurn: false },
