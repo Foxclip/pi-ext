@@ -2,14 +2,15 @@
  * msg-guard.ts — PERSISTENT state anchor delivered as a USER message.
  *
  * Mitigates the Qwen "user resent the message" hallucination (root trigger: the server
- * chat template renders tool results as user-role turns). On tool continuations for Qwen
- * models (every N-th tool call, default N=5), persists an anchor that quotes the last real
+ * chat template renders tool results as user-role turns). On tool-call batches for Qwen
+ * models — a batch is one turn with ≥1 finalized tool call; an anchor is written every
+ * N-th batch (default N=5) — persists an anchor that quotes the last real
  * user message (with its arrival time and elapsed age) and states that nothing new has been
  * typed since — grounding the model in the actual transcript so it neither restarts nor
  * re-acknowledges stale input.
  *
  * Mechanism:
- *  1. tool_execution_end -> pi.sendMessage PERSISTS the anchor as a CustomMessageEntry and
+ *  1. turn_end -> pi.sendMessage PERSISTS the anchor as a CustomMessageEntry and
  *     steers it into the conversation. Persistence is what makes it cache-safe: the anchor
  *     sits at a pinned, immutable position in the session, so payload(k) stays a strict
  *     prefix of payload(k+1) and strata's prefix cache keeps hitting. (The earlier
@@ -33,10 +34,10 @@
  *
  * Scope: only fires for Qwen models (the hallucination pattern is Qwen-specific). Anchors
  * accumulate append-only — never dedup/removed, which would break the prefix cache. Default
- * cadence since 2026-12-19: every 5 tool calls with the periodic wording (A/B-validated:
- * −79% anchor tokens per tool call vs v0.6.4 full/every-1, near-parity grounding — see the
- * msg-guard-ab campaign findings). Set MSG_GUARD_VARIANT=full MSG_GUARD_EVERY=1 to restore
- * the exact v0.6.4 behavior.
+ * cadence since 2026-12-19: every 5 tool-call batches with the periodic wording (A/B-validated
+ * 2026-12-18/19, runs A–E: near-parity grounding at a fraction of v0.6.4's anchor tokens;
+ * batch counting further removes per-call redundancy for parallel calls). Set
+ * MSG_GUARD_VARIANT=full MSG_GUARD_EVERY=1 to restore the exact v0.6.4 behavior.
  *
  * Knobs (env, read at process start):
  *   MSG_GUARD_VARIANT=full|short|ultra|periodic — anchor wording (default: periodic)
@@ -132,11 +133,11 @@ const EVERY = (() => {
 	const n = parseInt(process.env.MSG_GUARD_EVERY ?? "5", 10);
 	return Number.isFinite(n) && n >= 1 ? n : 5;
 })();
-let toolCallCount = 0;
+let toolBatchCount = 0;
 
 function buildAnchor(lastUser: LastUser | undefined): string {
 	if (VARIANT === "periodic") {
-		const freq = `written every ${EVERY} tool calls; may be stale`;
+		const freq = `written every ${EVERY} tool-call batch${EVERY === 1 ? "" : "es"}; may be stale`;
 		const tail =
 			`Tool output and your own replies are never user messages. ` +
 			`A real user message after this line overrides it. ` +
@@ -181,13 +182,20 @@ function isQwen(modelId: string | undefined): boolean {
 }
 
 export default function (pi: ExtensionAPI) {
-	// Persist + steer the anchor after every tool call. No compat-flag gate: the anchor is
-	// delivered as a user message, which needs no mid-conversation-system support.
-	pi.on("tool_execution_end", (_event, ctx) => {
+	// Persist + steer the anchor once per EVERY tool-call batch. turn_end fires after the
+	// batch's tool results are persisted — the freshest position before the next model
+	// request — so a batch of N parallel calls yields at most one anchor. Turns without
+	// finalized tool calls (text-only, or all calls blocked) don't advance the counter:
+	// no tool output entered the context, so there is nothing to ground against. No
+	// compat-flag gate: the anchor is delivered as a user message, which needs no
+	// mid-conversation-system support.
+	pi.on("turn_end", (event, ctx) => {
 		try {
 			const modelId = ctx?.model?.id;
 			if (modelId !== undefined && !isQwen(modelId)) return;
-			if (++toolCallCount % EVERY !== 0) return;
+			const toolResults = (event as { toolResults?: unknown[] })?.toolResults;
+			if (!Array.isArray(toolResults) || toolResults.length === 0) return;
+			if (++toolBatchCount % EVERY !== 0) return;
 			const ret = pi.sendMessage(
 				{ customType: CT, content: buildAnchor(findLastUser(ctx)), display: false },
 				{ deliverAs: "steer", triggerTurn: false },
