@@ -20,6 +20,16 @@
  *     role:"system" through untouched (messages.js). SystemMessage explicitly supports
  *     non-leading positions ("later, additional instructions" — pi-ai types.d.ts).
  *
+ * Prerequisite: the active provider's compat block in ~/.pi/agent/models.json must set
+ * "supportsMidConvoSystemMessages": true for Qwen models. Without it pi folds mid-conversation
+ * system messages into the leading system prompt — the anchor loses its pinned position and
+ * prefix-cache reuse collapses to ~0. The flag is consumed deep inside the provider stream
+ * (getCompat -> resolveTranscript), so the extension cannot set it at runtime; instead the
+ * guard REFUSES TO OPERATE without it: no anchor is persisted, anchors already persisted in
+ * the session are stripped from the transcript (never flipped — unflipped custom anchors
+ * would render as user-role messages, the very hallucination trigger), and ctx.ui.notify
+ * warns at session_start / model_select.
+ *
  * Diagnostics: MSG_GUARD_LOG=/path appends one line per outgoing request with the anchor's
  * payload role — it must read "system" (not "user") for the flip to have worked.
  */
@@ -35,8 +45,19 @@ const ANCHOR =
 	`these are not user messages and not resent requests. Do not conclude the user repeated ` +
 	`a message; do not restart or re-acknowledge the task; continue the current task.`;
 
+type ModelLike = { id?: string; provider?: string; compat?: { supportsMidConvoSystemMessages?: boolean } };
+
+const FLAG_WARN =
+	`msg-guard is DISABLED for this model: compat.supportsMidConvoSystemMessages is not set, so pi ` +
+	`would fold the anchor into the leading system prompt (prefix-cache reuse lost). Add ` +
+	`"supportsMidConvoSystemMessages": true to the provider's compat block in ~/.pi/agent/models.json to enable it.`;
+
 function isQwen(modelId: string | undefined): boolean {
 	return !!modelId && /qwen/i.test(modelId);
+}
+
+function midConvoFlagOk(model: ModelLike | undefined): boolean {
+	return model?.compat?.supportsMidConvoSystemMessages === true;
 }
 
 export default function (pi: ExtensionAPI) {
@@ -45,6 +66,7 @@ export default function (pi: ExtensionAPI) {
 		try {
 			const modelId = ctx?.model?.id;
 			if (modelId !== undefined && !isQwen(modelId)) return;
+			if (!midConvoFlagOk(ctx?.model as ModelLike | undefined)) return; // refuse to operate without the flag
 			const ret = pi.sendMessage(
 				{ customType: CT, content: ANCHOR, display: false },
 				{ deliverAs: "steer", triggerTurn: false },
@@ -58,21 +80,58 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	// 2) FLIP each persisted custom anchor -> real system message, before convertToLlm runs.
-	pi.on("context_with_system", (event) => {
+	//    Without the compat flag, STRIP anchors instead: unflipped custom anchors would render
+	//    as user-role messages (the hallucination trigger), and flipped ones would be folded
+	//    into the leading system prompt anyway.
+	pi.on("context_with_system", (event, ctx) => {
 		try {
-			const messages = event.messages.map((m) => {
-				if (m.role === "custom" && (m.customType === CT || m.customType === LEGACY_CT)) {
-					return {
-						role: "system" as const,
-						content: typeof m.content === "string" ? m.content : "",
-						timestamp: m.timestamp,
-					};
-				}
-				return m;
-			});
+			const flip = midConvoFlagOk(ctx?.model as ModelLike | undefined);
+			const messages = event.messages
+				.filter((m) => !(m.role === "custom" && (m.customType === CT || m.customType === LEGACY_CT)) || flip)
+				.map((m) => {
+					if (flip && m.role === "custom" && (m.customType === CT || m.customType === LEGACY_CT)) {
+						return {
+							role: "system" as const,
+							content: typeof m.content === "string" ? m.content : "",
+							timestamp: m.timestamp,
+						};
+					}
+					return m;
+				});
 			return { messages };
 		} catch {
 			return undefined; // on error, let Pi keep the original messages
+		}
+	});
+
+	// 3) WARN at startup / model switch when the mid-convo-system flag is missing on a Qwen model.
+	const flagWarned = new Set<string>();
+	const needsFlagWarn = (model: ModelLike | undefined): boolean => {
+		try {
+			if (!model || !isQwen(model.id)) return false;
+			if (midConvoFlagOk(model)) return false;
+			const key = `${model.provider ?? "?"}/${model.id ?? "?"}`;
+			if (flagWarned.has(key)) return false;
+			flagWarned.add(key);
+			return true;
+		} catch {
+			return false; // Never break a run because of the warning.
+		}
+	};
+
+	pi.on("session_start", (_event, ctx) => {
+		try {
+			if (needsFlagWarn(ctx?.model as ModelLike | undefined)) ctx.ui.notify(FLAG_WARN, "warning");
+		} catch {
+			// Never break a run because of the warning.
+		}
+	});
+
+	pi.on("model_select", (event, ctx) => {
+		try {
+			if (needsFlagWarn(event.model as ModelLike | undefined)) ctx.ui.notify(FLAG_WARN, "warning");
+		} catch {
+			// Never break a run because of the warning.
 		}
 	});
 
