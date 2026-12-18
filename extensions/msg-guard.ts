@@ -20,6 +20,13 @@
  *     role:"system" through untouched (messages.js). SystemMessage explicitly supports
  *     non-leading positions ("later, additional instructions" — pi-ai types.d.ts).
  *
+ * Prerequisite: the active provider's compat block in ~/.pi/agent/models.json must set
+ * "supportsMidConvoSystemMessages": true for Qwen models. Without it pi folds mid-conversation
+ * system messages into the leading system prompt — the anchor loses its pinned position,
+ * prefix-cache reuse collapses to ~0, and the guard weakens. The flag is consumed deep inside
+ * the provider stream (getCompat -> resolveTranscript), so the extension cannot set it at
+ * runtime; this file warns via ctx.ui.notify at session_start / model_select when it is missing.
+ *
  * Diagnostics: MSG_GUARD_LOG=/path appends one line per outgoing request with the anchor's
  * payload role — it must read "system" (not "user") for the flip to have worked.
  */
@@ -34,6 +41,13 @@ const ANCHOR =
 	`Everything after it is tool output (including dialog answers) and your own replies — ` +
 	`these are not user messages and not resent requests. Do not conclude the user repeated ` +
 	`a message; do not restart or re-acknowledge the task; continue the current task.`;
+
+type ModelLike = { id?: string; provider?: string; compat?: { supportsMidConvoSystemMessages?: boolean } };
+
+const FLAG_WARN =
+	`msg-guard: compat.supportsMidConvoSystemMessages is not enabled for this model — pi will ` +
+	`fold the anchor into the leading system prompt (prefix-cache reuse lost, guard weakened). ` +
+	`Add "supportsMidConvoSystemMessages": true to the provider's compat block in ~/.pi/agent/models.json.`;
 
 function isQwen(modelId: string | undefined): boolean {
 	return !!modelId && /qwen/i.test(modelId);
@@ -73,6 +87,37 @@ export default function (pi: ExtensionAPI) {
 			return { messages };
 		} catch {
 			return undefined; // on error, let Pi keep the original messages
+		}
+	});
+
+	// 3) WARN at startup / model switch when the mid-convo-system flag is missing on a Qwen model.
+	const flagWarned = new Set<string>();
+	const needsFlagWarn = (model: ModelLike | undefined): boolean => {
+		try {
+			if (!model || !isQwen(model.id)) return false;
+			if (model.compat?.supportsMidConvoSystemMessages === true) return false;
+			const key = `${model.provider ?? "?"}/${model.id ?? "?"}`;
+			if (flagWarned.has(key)) return false;
+			flagWarned.add(key);
+			return true;
+		} catch {
+			return false; // Never break a run because of the warning.
+		}
+	};
+
+	pi.on("session_start", (_event, ctx) => {
+		try {
+			if (needsFlagWarn(ctx?.model as ModelLike | undefined)) ctx.ui.notify(FLAG_WARN, "warning");
+		} catch {
+			// Never break a run because of the warning.
+		}
+	});
+
+	pi.on("model_select", (event, ctx) => {
+		try {
+			if (needsFlagWarn(event.model as ModelLike | undefined)) ctx.ui.notify(FLAG_WARN, "warning");
+		} catch {
+			// Never break a run because of the warning.
 		}
 	});
 
