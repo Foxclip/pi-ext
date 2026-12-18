@@ -18,7 +18,7 @@ auto-discovers each directory).
 
 | Extension | What it does |
 |---|---|
-| `msg-guard` | Mitigates the Qwen "user resent the message" hallucination: on every tool continuation for Qwen models, persists a state anchor (nothing new typed since the original prompt) and flips it to a system-role message before the request goes out — cache-safe (anchor sits at a pinned position in the session, so the prefix cache keeps hitting). **Requires** `compat.supportsMidConvoSystemMessages: true` on the provider in `models.json` — without it the extension refuses to operate and warns at startup.) Successor of the removed `qwen-repeat-guard`; see the file header for the verified failure analysis. |
+| `msg-guard` | Mitigates the Qwen "user resent the message" hallucination: on every tool continuation for Qwen models, persists a state anchor quoting the last real user message (with arrival time + elapsed age) and stating nothing new has been typed since. Delivered as a user-role message at a pinned, immutable position in the session — cache-safe (each payload stays a strict prefix of the next, so the prefix cache keeps hitting). No provider compat flag required. Successor of the removed `qwen-repeat-guard`; see the file header for the verified failure analysis — including why the earlier system-role flip was dropped (billion-context-pi's forced-prompt projection discards mid-conversation system messages). |
 
 ## Install
 

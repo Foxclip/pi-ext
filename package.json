@@ -1,7 +1,7 @@
 {
   "name": "pi-ext",
   "version": "0.6.4",
-  "description": "Foxclip's pi agent package: skills (pi-supervisor child-agent harness, bughunt hard-bug methodology, pi-vm VirtualBox/VMware labs, strata-config post-update Strata tweak re-apply, vpn-control, yt-download, screen-rec) + extensions (msg-guard: persistent system-role state anchor mitigating Qwen repeated-user-message hallucination)",
+  "description": "Foxclip's pi agent package: skills (pi-supervisor child-agent harness, bughunt hard-bug methodology, pi-vm VirtualBox/VMware labs, strata-config post-update Strata tweak re-apply, vpn-control, yt-download, screen-rec) + extensions (msg-guard: persistent state anchor mitigating Qwen repeated-user-message hallucination)",
   "keywords": ["pi-package", "skills"],
   "engines": { "node": ">=22.19.0" },
   "publishConfig": { "access": "public" }

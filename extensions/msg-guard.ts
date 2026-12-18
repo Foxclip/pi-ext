@@ -1,48 +1,43 @@
 /**
- * msg-guard.ts — PERSISTENT state anchor delivered as a SYSTEM message.
+ * msg-guard.ts — PERSISTENT state anchor delivered as a USER message.
  *
  * Mitigates the Qwen "user resent the message" hallucination (root trigger: the server
- * chat template renders tool results as user-role turns). Cache-safe successor of the
- * removed qwen-repeat-guard, fixing the weaknesses of both prior approaches:
- *  - qwen-repeat-guard (transient system append via before_provider_request): the anchor is
- *    not a session message, so strata's prefix matcher collapses KV reuse to ~1669 tokens.
- *  - qwen-optB (persistent custom message): cache-safe, but convertToLlm renders it as a
- *    USER-role message — which risks re-triggering the very "user resent my message"
- *    hallucination the guard exists to prevent.
+ * chat template renders tool results as user-role turns). On every tool continuation for
+ * Qwen models, persists an anchor that quotes the last real user message (with its arrival
+ * time and elapsed age) and states that nothing new has been typed since — grounding the
+ * model in the actual transcript so it neither restarts nor re-acknowledges stale input.
  *
- * Mechanism (verified against pi source):
- *  1. tool_execution_end -> pi.sendMessage PERSISTS the anchor as a CustomMessageEntry (in the
- *     session). Persistence is what makes it cache-safe: the anchor is present in every
- *     re-render at a pinned position, so payload(k) stays a strict prefix of payload(k+1).
- *     The anchor quotes the last real user message (whitespace-collapsed, <=80 chars) to ground
- *     the model in the actual transcript; falls back to the static text when none is found.
- *  2. context_with_system runs on the AgentMessage[] transcript BEFORE convertToLlm, while
- *     customType is still present (runner.js emitContext -> sdk transformContext). This handler
- *     flips each persisted custom anchor into a real SystemMessage. convertToLlm then passes
- *     role:"system" through untouched (messages.js). SystemMessage explicitly supports
- *     non-leading positions ("later, additional instructions" — pi-ai types.d.ts).
+ * Mechanism:
+ *  1. tool_execution_end -> pi.sendMessage PERSISTS the anchor as a CustomMessageEntry and
+ *     steers it into the conversation. Persistence is what makes it cache-safe: the anchor
+ *     sits at a pinned, immutable position in the session, so payload(k) stays a strict
+ *     prefix of payload(k+1) and strata's prefix cache keeps hitting. (The earlier
+ *     qwen-repeat-guard appended transiently at before_provider_request time instead; the
+ *     prefix matcher then collapsed KV reuse to ~1669 tokens.)
+ *  2. Delivery role is USER, by design: pi's convertToLlm renders the custom entry as a
+ *     user message and the steer copy arrives as user directly. User-role messages survive
+ *     every pi context projection and provider path.
  *
- * Prerequisite: the active provider's compat block in ~/.pi/agent/models.json must set
- * "supportsMidConvoSystemMessages": true for Qwen models. Without it pi folds mid-conversation
- * system messages into the leading system prompt — the anchor loses its pinned position and
- * prefix-cache reuse collapses to ~0. The flag is consumed deep inside the provider stream
- * (getCompat -> resolveTranscript), so the extension cannot set it at runtime; instead the
- * guard REFUSES TO OPERATE without it: no anchor is persisted, anchors already persisted in
- * the session are stripped from the transcript (never flipped — unflipped custom anchors
- * would render as user-role messages, the very hallucination trigger), and ctx.ui.notify
- * warns at session_start / model_select.
+ * Why NOT role:"system" (the previous design, dropped 2026-12-18):
+ *  A context_with_system hook used to flip each persisted anchor into a SystemMessage,
+ *  guarded by compat.supportsMidConvoSystemMessages. That can never work in this
+ *  environment: billion-context-pi's before_agent_start returns a systemPrompt on every
+ *  run, which sets pi's forceSystemPrompt; pi's forced-prompt projection
+ *  (_installAgentForcedPromptProjection) then rebuilds every request as
+ *  [forced system head, ...non-system messages], DISCARDING all mid-conversation system
+ *  messages — verified end-to-end: flipped anchors never reach the wire (the before_provider_request
+ *  payload drops them regardless of the compat flag). The attribution risk of user-role
+ *  harness text is mitigated by the explicit "[msg-guard]" label and the self-describing
+ *  tail, verified in practice over long agentic chains.
  *
- * Diagnostics: MSG_GUARD_LOG=/path appends one line per outgoing request with the anchor's
- * payload role — it must read "system" (not "user") for the flip to have worked.
+ * Scope: only fires for Qwen models (the hallucination pattern is Qwen-specific). Anchors
+ * accumulate one per tool call by design — dedup would remove mid-transcript messages and
+ * break the prefix cache.
  */
 
-import { appendFileSync } from "node:fs";
 import { type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
 const CT = "msg-guard";
-const LEGACY_CT = "qwen-optB-sys"; // anchors persisted under the old name, before the rename
-// Anchors persisted before the [msg-guard] prefix change carry "[pi-state-check]"; the flip
-// matches on customType, so old and new anchors both keep working.
 const QUOTE_MAX = 80;
 
 function userText(content: unknown): string {
@@ -56,12 +51,14 @@ function userText(content: unknown): string {
 	return "";
 }
 
+type LastUser = { text: string; timestamp: string | undefined };
+
 // Last real user message on the current branch (role "user"; anchors/steers are role "custom"
 // and task results are "toolResult", so those are excluded). undefined -> static fallback.
-function findLastUserText(ctx: { sessionManager?: { getBranch?: () => unknown[] } } | undefined): string | undefined {
+function findLastUser(ctx: { sessionManager?: { getBranch?: () => unknown[] } } | undefined): LastUser | undefined {
 	try {
 		const entries = ctx?.sessionManager?.getBranch?.() as
-			| Array<{ type?: string; message?: { role?: string; content?: unknown } }>
+			| Array<{ type?: string; timestamp?: string; message?: { role?: string; content?: unknown } }>
 			| undefined;
 		if (!Array.isArray(entries)) return undefined;
 		for (let i = entries.length - 1; i >= 0; i--) {
@@ -69,7 +66,10 @@ function findLastUserText(ctx: { sessionManager?: { getBranch?: () => unknown[] 
 			if (e?.type !== "message" || e.message?.role !== "user") continue;
 			const t = userText(e.message.content).replace(/\s+/g, " ").trim();
 			if (t.length === 0) continue;
-			return t.length > QUOTE_MAX ? `${t.slice(0, QUOTE_MAX)}…` : t;
+			return {
+				text: t.length > QUOTE_MAX ? `${t.slice(0, QUOTE_MAX)}…` : t,
+				timestamp: typeof e.timestamp === "string" ? e.timestamp : undefined,
+			};
 		}
 	} catch {
 		// ignore — fall back to the static anchor
@@ -77,41 +77,60 @@ function findLastUserText(ctx: { sessionManager?: { getBranch?: () => unknown[] 
 	return undefined;
 }
 
+// Elapsed time since the last user message, computed at anchor-write time. The anchor is
+// immutable once persisted, so "N min ago" stays a historically true statement.
+function formatAgo(iso: string | undefined, now: number): string | undefined {
+	if (!iso) return undefined;
+	const ts = Date.parse(iso);
+	if (Number.isNaN(ts)) return undefined;
+	const s = Math.max(0, Math.round((now - ts) / 1000));
+	if (s < 90) return "just now";
+	const min = Math.floor(s / 60);
+	if (min < 60) return `${min} min ago`;
+	const h = Math.floor(min / 60);
+	if (h < 24) return `${h} h ${min % 60} min ago`;
+	return `${Math.floor(h / 24)} d ago`;
+}
+
+function formatClock(iso: string | undefined): string | undefined {
+	if (!iso) return undefined;
+	const d = new Date(iso);
+	if (Number.isNaN(d.getTime())) return undefined;
+	return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+}
+
 const ANCHOR_TAIL =
 	`Everything after it is tool output (including dialog answers) and your own replies — ` +
 	`these are not user messages and not resent requests. Do not conclude the user repeated ` +
 	`a message; do not restart or re-acknowledge the task; continue the current task.`;
 
-function buildAnchor(lastUserText: string | undefined): string {
-	return lastUserText !== undefined
-		? `[msg-guard] Last user message: "${lastUserText}". No new typed user message has arrived since it. ${ANCHOR_TAIL}`
-		: `[msg-guard] No new typed user message has arrived since the original task prompt. ${ANCHOR_TAIL}`;
+function buildAnchor(lastUser: LastUser | undefined): string {
+	if (lastUser === undefined) {
+		return `[msg-guard] No new typed user message has arrived since the original task prompt. ${ANCHOR_TAIL}`;
+	}
+	const ago = formatAgo(lastUser.timestamp, Date.now());
+	const clock = formatClock(lastUser.timestamp);
+	const when = ago !== undefined ? (clock !== undefined ? `arrived ${ago}, at ${clock}` : ago) : undefined;
+	const head =
+		when !== undefined
+			? `[msg-guard] Last user message (${when}): "${lastUser.text}". No new typed user message has arrived since it.`
+			: `[msg-guard] Last user message: "${lastUser.text}". No new typed user message has arrived since it.`;
+	return `${head} ${ANCHOR_TAIL}`;
 }
-
-type ModelLike = { id?: string; provider?: string; compat?: { supportsMidConvoSystemMessages?: boolean } };
-
-const FLAG_WARN =
-	`msg-guard is DISABLED for this model: compat.supportsMidConvoSystemMessages is not set, so pi ` +
-	`would fold the anchor into the leading system prompt (prefix-cache reuse lost). Add ` +
-	`"supportsMidConvoSystemMessages": true to the provider's compat block in ~/.pi/agent/models.json to enable it.`;
 
 function isQwen(modelId: string | undefined): boolean {
 	return !!modelId && /qwen/i.test(modelId);
 }
 
-function midConvoFlagOk(model: ModelLike | undefined): boolean {
-	return model?.compat?.supportsMidConvoSystemMessages === true;
-}
-
 export default function (pi: ExtensionAPI) {
-	// 1) PERSIST the anchor as a session message (cache-safe: present in every re-render).
+	// Persist + steer the anchor after every tool call. No compat-flag gate: the anchor is
+	// delivered as a user message, which needs no mid-conversation-system support.
 	pi.on("tool_execution_end", (_event, ctx) => {
 		try {
 			const modelId = ctx?.model?.id;
 			if (modelId !== undefined && !isQwen(modelId)) return;
-			if (!midConvoFlagOk(ctx?.model as ModelLike | undefined)) return; // refuse to operate without the flag
 			const ret = pi.sendMessage(
-				{ customType: CT, content: buildAnchor(findLastUserText(ctx)), display: false },
+				{ customType: CT, content: buildAnchor(findLastUser(ctx)), display: false },
 				{ deliverAs: "steer", triggerTurn: false },
 			) as unknown;
 			if (ret && typeof (ret as Promise<void>).catch === "function") {
@@ -119,95 +138,6 @@ export default function (pi: ExtensionAPI) {
 			}
 		} catch {
 			// Never break a run because of the guard.
-		}
-	});
-
-	// 2) FLIP each persisted custom anchor -> real system message, before convertToLlm runs.
-	//    Without the compat flag, STRIP anchors instead: unflipped custom anchors would render
-	//    as user-role messages (the hallucination trigger), and flipped ones would be folded
-	//    into the leading system prompt anyway.
-	pi.on("context_with_system", (event, ctx) => {
-		try {
-			const flip = midConvoFlagOk(ctx?.model as ModelLike | undefined);
-			const messages = event.messages
-				.filter((m) => !(m.role === "custom" && (m.customType === CT || m.customType === LEGACY_CT)) || flip)
-				.map((m) => {
-					if (flip && m.role === "custom" && (m.customType === CT || m.customType === LEGACY_CT)) {
-						return {
-							role: "system" as const,
-							content: typeof m.content === "string" ? m.content : "",
-							timestamp: m.timestamp,
-						};
-					}
-					return m;
-				});
-			return { messages };
-		} catch {
-			return undefined; // on error, let Pi keep the original messages
-		}
-	});
-
-	// 3) WARN at startup / model switch when the mid-convo-system flag is missing on a Qwen model.
-	const flagWarned = new Set<string>();
-	const needsFlagWarn = (model: ModelLike | undefined): boolean => {
-		try {
-			if (!model || !isQwen(model.id)) return false;
-			if (midConvoFlagOk(model)) return false;
-			const key = `${model.provider ?? "?"}/${model.id ?? "?"}`;
-			if (flagWarned.has(key)) return false;
-			flagWarned.add(key);
-			return true;
-		} catch {
-			return false; // Never break a run because of the warning.
-		}
-	};
-
-	pi.on("session_start", (_event, ctx) => {
-		try {
-			if (needsFlagWarn(ctx?.model as ModelLike | undefined)) ctx.ui.notify(FLAG_WARN, "warning");
-		} catch {
-			// Never break a run because of the warning.
-		}
-	});
-
-	pi.on("model_select", (event, ctx) => {
-		try {
-			if (needsFlagWarn(event.model as ModelLike | undefined)) ctx.ui.notify(FLAG_WARN, "warning");
-		} catch {
-			// Never break a run because of the warning.
-		}
-	});
-
-	// Diagnostics: confirm the anchor reaches the payload as role:"system".
-	pi.on("before_provider_request", (event, ctx) => {
-		try {
-			const logFile = process.env.MSG_GUARD_LOG;
-			if (!logFile) return;
-			const payload = event.payload as { messages?: Array<{ role?: string; content?: unknown }> } | undefined;
-			const messages = payload?.messages;
-			if (!Array.isArray(messages)) return;
-			let anchorRole = "(absent)";
-			let anchorCount = 0;
-			const roles: string[] = [];
-			for (const m of messages) {
-				roles.push(m.role ?? "?");
-				let text = "";
-				if (typeof m.content === "string") text = m.content;
-				else if (Array.isArray(m.content)) {
-					text = m.content
-						.filter((p: unknown): p is { type: string; text?: string } => !!p && typeof p === "object" && (p as { type?: string }).type === "text")
-						.map((p) => p.text ?? "")
-						.join(" ");
-				}
-				if (text.includes("[msg-guard]") || text.includes("[pi-state-check]")) {
-					anchorRole = m.role ?? "?";
-					anchorCount++;
-				}
-			}
-			const tail = roles.slice(-6).join(",");
-			appendFileSync(logFile, `[msg-guard] model=${ctx?.model?.id ?? "?"} n=${messages.length} anchorRole=${anchorRole} anchors=${anchorCount} tail=[${tail}]\n`, "utf8");
-		} catch {
-			// ignore diagnostics failures
 		}
 	});
 }
