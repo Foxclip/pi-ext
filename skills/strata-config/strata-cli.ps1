@@ -13,8 +13,9 @@
          vision engine at the CURRENT Strata version, re-asserts the GPU-vision
          + min-tokens + conversation-cache slots/mib + concurrent-requests tweaks, and sets the fixed api_key;
       4. makes sure the launcher bat exists (regenerates it when missing);
-      5. makes sure pi's models.json points at http://127.0.0.1:18500/v1 with
-         the fixed key (rewrites it only when it differs);
+      5. TOGGLE ($PointPiAtCustom, on by default): makes sure pi's models.json
+         points at http://127.0.0.1:18500/v1 with the fixed key (rewrites it
+         only when it differs), or leaves pi untouched when off;
       6. refuses to start while port 18500 is already in use, and (when
          listening beyond localhost) makes sure a Windows firewall rule allows
          inbound TCP on the port - creates one when elevated, otherwise prints
@@ -37,6 +38,9 @@
 $ErrorActionPreference = "Stop"
 
 # ------------------------------------------------------------------ constants
+# >>> Toggle: re-point pi's models.json at this CLI server ($true = everyday
+# >>> behavior), or run standalone and leave pi's models.json untouched ($false).
+$PointPiAtCustom = $true
 # >>> THE KNOB: which installed model this server serves. Change it to another
 # >>> model's exact model_name; the script re-derives the base config by itself.
 $ModelName = "qwen4-35b-a3b-ud-q4_k_m"
@@ -221,28 +225,32 @@ pause
     Write-Host "[4/7] Launcher bat present." -ForegroundColor Green
 }
 
-# ------------------------------------------------------------------ 5. ensure pi points at the CLI server
-if (Test-Path $ModelsJson) {
-    try {
-        $m = Get-Content $ModelsJson -Raw | ConvertFrom-Json
-        $wantUrl = "http://127.0.0.1:$Port/v1"
-        if ($m.providers.strata.baseUrl -ne $wantUrl -or $m.providers.strata.apiKey -ne $FixedKey) {
-            Copy-Item $ModelsJson "$ModelsJson.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')" -Force
-            $m.providers.strata.baseUrl = $wantUrl
-            $m.providers.strata.apiKey  = $FixedKey
-            $mj = $m | ConvertTo-Json -Depth 30
-            $null = $mj | ConvertFrom-Json
-            [System.IO.File]::WriteAllText($ModelsJson, $mj, $Utf8NoBom)
-            Write-Host "[5/7] pi models.json -> $wantUrl + fixed key." -ForegroundColor Green
-        } else {
-            Write-Host "[5/7] pi models.json already points at the CLI server." -ForegroundColor Green
+# ------------------------------------------------------------------ 5. ensure pi points at the CLI server (TOGGLE)
+if ($PointPiAtCustom) {
+    if (Test-Path $ModelsJson) {
+        try {
+            $m = Get-Content $ModelsJson -Raw | ConvertFrom-Json
+            $wantUrl = "http://127.0.0.1:$Port/v1"
+            if ($m.providers.strata.baseUrl -ne $wantUrl -or $m.providers.strata.apiKey -ne $FixedKey) {
+                Copy-Item $ModelsJson "$ModelsJson.bak-$(Get-Date -Format 'yyyyMMdd-HHmmss')" -Force
+                $m.providers.strata.baseUrl = $wantUrl
+                $m.providers.strata.apiKey  = $FixedKey
+                $mj = $m | ConvertTo-Json -Depth 30
+                $null = $mj | ConvertFrom-Json
+                [System.IO.File]::WriteAllText($ModelsJson, $mj, $Utf8NoBom)
+                Write-Host "[5/7] pi models.json -> $wantUrl + fixed key." -ForegroundColor Green
+            } else {
+                Write-Host "[5/7] pi models.json already points at the CLI server." -ForegroundColor Green
+            }
+        } catch {
+            Write-Host "[5/7] WARNING: could not check/patch pi models.json: $_" -ForegroundColor Yellow
+            Write-Host "      Set it manually: baseUrl=$wantUrl  apiKey=$FixedKey" -ForegroundColor Yellow
         }
-    } catch {
-        Write-Host "[5/7] WARNING: could not check/patch pi models.json: $_" -ForegroundColor Yellow
-        Write-Host "      Set it manually: baseUrl=$wantUrl  apiKey=$FixedKey" -ForegroundColor Yellow
+    } else {
+        Write-Host "[5/7] pi not found - skipped. If you install pi later: baseUrl=http://127.0.0.1:$Port/v1  apiKey=$FixedKey" -ForegroundColor Yellow
     }
 } else {
-    Write-Host "[5/7] pi not found - skipped. If you install pi later: baseUrl=http://127.0.0.1:$Port/v1  apiKey=$FixedKey" -ForegroundColor Yellow
+    Write-Host "[5/7] pi left untouched (toggle OFF - standalone). Set `$PointPiAtCustom = `$true to re-point pi." -ForegroundColor Yellow
 }
 
 # ------------------------------------------------------------------ 6. port free?
