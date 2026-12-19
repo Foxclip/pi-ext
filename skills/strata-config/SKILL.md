@@ -1,6 +1,6 @@
 ---
 name: strata-config
-description: "Re-apply the local Strata tweaks that Strata app updates silently revert — large HTTP request bodies (host-server body limit), the vision image-cache trim cap, GPU vision encoding, and conversation-cache min-tokens. Use after any Strata update or reinstall, or when these symptoms return — large multimodal requests failing with body-too-large/413, image-heavy sessions re-encoding every turn, vision encoding falling back to CPU, or conversation-cache eviction SSD churn. Covers locating the active bundle and instance configs, the migration restart flow, verification, skip-if-upstream-fixed rules, and the bundled self-healing CLI launcher (strata-cli.ps1 — portable, regenerates its own bat/config/pi models.json)."
+description: "Re-apply the local Strata tweaks that Strata app updates silently revert — large HTTP request bodies (host-server body limit), the vision image-cache trim cap, GPU vision encoding, and conversation-cache min-tokens. Use after any Strata update or reinstall, or when these symptoms return — large multimodal requests failing with body-too-large/413, image-heavy sessions re-encoding every turn, vision encoding falling back to CPU, or conversation-cache eviction SSD churn. Covers locating the active bundle and instance configs, the migration restart flow, verification, skip-if-upstream-fixed rules, and the bundled self-healing CLI launcher (strata-cli.ps1 — portable, regenerates its own bat/config/pi models.json). Also bundles strata-switch.ps1 — a safe official-vs-custom build toggle (auto-fallback to official)."
 ---
 
 # strata-config — re-apply local Strata tweaks after updates
@@ -61,6 +61,31 @@ then re-points pi's `models.json`
 at `http://127.0.0.1:18500/v1` and serves in the foreground. Knobs at the top: `$ModelName`
 (which installed model to serve — switching it re-derives the base config), `$Parallel`,
 `$MinVal`, `$SlotsVal`, `$CacheVal`, `$Port`, `$ListenHost`, `$FixedKey`.
+
+### The build-switch script (bundled with this skill)
+
+**`strata-config/strata-switch.ps1`** safely toggles the single Strata API port (default
+`18500`) between the **official** CLI build and a **custom/dev** build — the safety net for
+iterating on Strata's source:
+
+- **Dev loop:** edit source → build → deploy the engine to your custom location → run
+  `strata-switch.ps1 -ToCustom`. It restarts the custom build on the port; if that build
+  **fails to start** (bad compile, geometry/CUDA error, crash-on-load) it **automatically
+  falls back to the official build**, so a broken experiment never leaves you server-less.
+- **Detection:** finds the current owner of the port via its process tree + engine path,
+  stops it, and launches the target.
+- **Health check:** waits for the port, then probes `/v1/models` **with the fixed API key**
+  and requires a true **200** — a live server answers 401 without the key and a dead engine
+  can still 401/500, so the authenticated 200 is what proves the engine is actually serving.
+  It polls until `-TimeoutSec` (default 180) before declaring failure and falling back.
+- **Knobs at the top:** `$Port`, `$ApiKey`, `$OfficialLauncher` (default
+  `%USERPROFILE%\Desktop\strata-cli.ps1`), `$CustomLauncher` (default
+  `E:\StrataCustom\strata-cli.ps1` — edit to wherever your custom Strata lives).
+- **Flags:** `-ToCustom` / `-ToOfficial` (explicit target), `-DryRun` (print the plan and
+  current state, change nothing), `-TimeoutSec` (health-wait budget).
+- **Caution:** switching restarts the server, so live inference sessions on that port are
+  interrupted while it happens — the switch runs to completion inside the calling tool call
+  and the session resumes on the new backend once health returns. Run `-DryRun` first.
 
 ### LAN access for VMs
 
